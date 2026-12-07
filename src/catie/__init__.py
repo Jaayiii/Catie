@@ -1,0 +1,1 @@
+"""CATIE independent document checker."""
