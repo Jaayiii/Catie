@@ -1,4 +1,5 @@
 from pathlib import Path
+from dataclasses import replace
 
 import pytest
 
@@ -22,9 +23,14 @@ def test_result_table_and_detail_panel(tmp_path, monkeypatch):
                     left_meaning="明细求和", right_meaning="披露合计",
                     edit_location="明细情况!B8", source_location="GET:明细情况!B8",
                     suggestion="复核附注合计", current_amount=100, expected_amount=90)
-    window._finished(tmp_path / "checks.xlsx", [result], "")
+    passed = replace(result, rule_id="C002", status="通过", suggestion="无需修改")
+    window._finished(tmp_path / "checks.xlsx", [result, passed], "")
     assert window.table.columnCount() == 11
     assert window.table.item(0, 3).text() == "货币资金附注期末合计"
+    assert window.table.item(0, 2).background().color().name() != window.table.item(1, 2).background().color().name()
+    assert window.table.item(0, 2).font().bold()
     assert "修改建议：复核附注合计" in window.detail.toPlainText()
     assert "当前金额：100" in window.detail.toPlainText()
+    window.table.setCurrentCell(1, 0)
+    assert "修改建议：无需修改" in window.detail.toPlainText()
     window.close()

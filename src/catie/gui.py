@@ -11,12 +11,21 @@ from .light import check, load_rules
 def main():
     try:
         from PySide6.QtCore import QThread, Signal
+        from PySide6.QtGui import QColor
         from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
                                        QHBoxLayout, QLabel, QLineEdit, QMainWindow,
                                        QMessageBox, QPushButton, QTableWidget,
                                        QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget)
     except ImportError as error:
         raise RuntimeError("图形界面需要 PySide6；请安装 audit-catie[gui]") from error
+
+    status_colors = {
+        "通过": ("#E8F5EA", "#176136"),
+        "异常": ("#FDECEC", "#A92323"),
+        "无法检查": ("#FFF1D6", "#805400"),
+        "未填写/待确认": ("#EAF2FF", "#1855A3"),
+        "不适用": ("#F1F3F5", "#58616B"),
+    }
 
     class Worker(QThread):
         done = Signal(object, object, str)
@@ -76,6 +85,10 @@ def main():
             buttons.addWidget(self.export)
             self.status = QLabel("双击结果行可在 Excel 中定位来源单元格")
             layout.addWidget(self.status)
+            legend = QLabel("　".join(
+                f'<span style="background:{background};color:{foreground};padding:3px 8px;">{label}</span>'
+                for label, (background, foreground) in status_colors.items()))
+            layout.addWidget(legend)
             self.table = QTableWidget(0, 11)
             self.table.setHorizontalHeaderLabels(["规则", "类型", "状态", "核对对象", "逻辑说明", "计算过程",
                                                   "左侧", "右侧", "差异", "修改位置", "原因/来源"])
@@ -221,7 +234,15 @@ def main():
                           item.reason + (" | " if item.reason and item.sources else "") +
                           "; ".join(source.label() for source in item.sources))
                 for col, value in enumerate(values):
-                    self.table.setItem(row, col, QTableWidgetItem("" if value is None else str(value)))
+                    cell = QTableWidgetItem("" if value is None else str(value))
+                    background, foreground = status_colors.get(item.status, ("#FFFFFF", "#263238"))
+                    cell.setBackground(QColor(background))
+                    if col == 2:
+                        cell.setForeground(QColor(foreground))
+                        font = cell.font()
+                        font.setBold(True)
+                        cell.setFont(font)
+                    self.table.setItem(row, col, cell)
             if results:
                 self.table.setCurrentCell(0, 0)
             self.status.setText(f"完成：{len(results)} 项检查；结果已导出至 {path}")
@@ -231,6 +252,9 @@ def main():
                 self.detail.clear()
                 return
             item = self.results[row]
+            background, foreground = status_colors.get(item.status, ("#FFFFFF", "#263238"))
+            self.detail.setStyleSheet(
+                f"QTextEdit {{ background-color: {background}; border: 1px solid {foreground}; color: #263238; }}")
             fields = (("规则编号", item.rule_id), ("检查类型", item.category),
                       ("核对对象", item.object_name), ("规则说明", item.logic),
                       ("左侧含义", item.left_meaning), ("右侧含义", item.right_meaning),
