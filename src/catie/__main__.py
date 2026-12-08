@@ -15,6 +15,8 @@ from .engines.tiein import execute_tiein
 from .services.export import export_results
 from .linker import link
 from .studio import run_studio
+from .repository import archive_run, compare_runs
+from .workflows import run_checker, run_linker
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24,11 +26,14 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--word", type=Path, required=True)
     check.add_argument("--config", type=Path, required=True)
     check.add_argument("--get", type=Path, help="可选 GET 工作簿，仅验证来源表格映射")
+    check.add_argument("--excel", type=Path, help="可选已完成财务报表 Excel")
+    check.add_argument("--notes", type=Path, help="可选已完成附注 Excel")
     check.add_argument("--out", type=Path, required=True)
     linker = commands.add_parser("link", help="用 Office COM 将 Excel 金额写入 Word 副本")
     linker.add_argument("--excel", type=Path, required=True)
     linker.add_argument("--word", type=Path, required=True)
     linker.add_argument("--config", type=Path, required=True)
+    linker.add_argument("--statement-template", type=Path, help="可选四表 Excel 模板")
     linker.add_argument("--out", type=Path, required=True)
     studio = commands.add_parser("studio", help="P1-1 TB、调整与审定数计算")
     studio.add_argument("--tb", type=Path, required=True)
@@ -37,19 +42,44 @@ def main(argv: list[str] | None = None) -> int:
     studio.add_argument("--out", type=Path, required=True)
     studio.add_argument("--p12", action="store_true", help="启用附注、四表绑定计划及报告参数")
     studio.add_argument("--auxiliary", type=Path, help="辅助台账 .xlsx")
+    studio.add_argument("--statement-template", type=Path, help="四表 Excel 模板 .xlsx，另存为副本")
+    studio.add_argument("--db", type=Path, help="同时归档到 SQLite 数据库")
+    archive = commands.add_parser("archive", help="归档已生成的 Studio 工作簿")
+    archive.add_argument("--workbook", type=Path, required=True)
+    archive.add_argument("--db", type=Path, required=True)
+    diff = commands.add_parser("diff", help="比较同一项目的两次 Studio 运行")
+    diff.add_argument("--db", type=Path, required=True)
+    diff.add_argument("--project", required=True)
+    diff.add_argument("--before", required=True)
+    diff.add_argument("--after", required=True)
     args = parser.parse_args(argv)
     try:
+        if args.command == "archive":
+            if args.workbook.suffix.lower() != ".xlsx" or not args.workbook.is_file():
+                raise ValueError("归档文件须为现有 Studio .xlsx")
+            print(archive_run(args.db, args.workbook))
+            return 0
+        if args.command == "diff":
+            for change in compare_runs(args.db, args.project, args.before, args.after):
+                print(f"{change.kind}\t{change.key}\t{change.before}\t{change.after}\t{change.change}")
+            return 0
         if args.command == "studio":
             inputs = (args.tb, args.adjustments, args.config)
             if any(path.suffix.lower() != ".xlsx" or not path.is_file() for path in inputs):
                 raise ValueError("studio 输入须为现有 .xlsx 文件")
             if args.auxiliary and (not args.p12 or args.auxiliary.suffix.lower() != ".xlsx" or not args.auxiliary.is_file()):
                 raise ValueError("辅助台账须与 --p12 一起提供现有 .xlsx 文件")
+            if args.statement_template and (not args.p12 or args.statement_template.suffix.lower() != ".xlsx" or not args.statement_template.is_file()):
+                raise ValueError("四表模板须与 --p12 一起提供现有 .xlsx 文件")
             output_root = args.out.resolve()
-            if any(output_root == path.resolve() or output_root in path.resolve().parents for path in (*inputs, *((args.auxiliary,) if args.auxiliary else ()))):
+            extra_inputs = tuple(path for path in (args.auxiliary, args.statement_template) if path)
+            if any(output_root == path.resolve() or output_root in path.resolve().parents for path in (*inputs, *extra_inputs)):
                 raise ValueError("输出目录不能是输入文件或其上级目录")
             destination = run_studio(args.tb, args.adjustments, args.config, args.out,
-                                     p12=args.p12, auxiliary_path=args.auxiliary)
+                                     p12=args.p12, auxiliary_path=args.auxiliary,
+                                     statement_template=args.statement_template)
+            if args.db:
+                archive_run(args.db, destination)
             print(destination)
             if args.p12:
                 from openpyxl import load_workbook
@@ -61,50 +91,12 @@ def main(argv: list[str] | None = None) -> int:
                     book.close()
             return 0
         if args.command == "link":
-            if args.excel.suffix.lower() not in {".xls", ".xlsx", ".xlsm"} or args.word.suffix.lower() != ".docx" or args.config.suffix.lower() != ".xlsx":
-                raise ValueError("link 输入类型须为 Excel、.docx 和配置 .xlsx")
-            if not all(path.is_file() for path in (args.excel, args.word, args.config)):
-                raise ValueError("输入文件不存在")
-            output_root = args.out.resolve()
-            if any(output_root == path.resolve() or output_root in path.resolve().parents for path in (args.excel, args.word, args.config)):
-                raise ValueError("输出目录不能是输入文件或其上级目录")
-            destination = output_root / uuid4().hex
-            destination.mkdir(parents=True, exist_ok=False)
-            draft = destination / "draft.docx"
-            try:
-                link(args.excel, args.word, args.config, draft)
-            except Exception:
-                draft.unlink(missing_ok=True)
-                raise
-            print(draft)
+            print(run_linker(args.excel, args.word, args.config, args.out, args.statement_template))
             return 0
-        if args.word.suffix.lower() != ".docx" or args.config.suffix.lower() != ".xlsx":
-            raise ValueError("输入类型须为 .docx 与 .xlsx")
-        if not args.word.is_file() or not args.config.is_file():
-            raise ValueError("输入文件不存在")
-        if args.get is not None and (args.get.suffix.lower() != ".xlsx" or not args.get.is_file()):
-            raise ValueError("GET 文件须为现有 .xlsx")
-        output_root = args.out.resolve()
-        if output_root in {args.word.resolve(), args.config.resolve(), args.get.resolve() if args.get else None}:
-            raise ValueError("输出路径不能覆盖输入")
-        config = load_config(args.config)
-        snapshot = parse_document(args.word)
-        results = execute_checks(snapshot, config) + execute_tiein(snapshot, config)
-        if args.get:
-            results += check_get_mapping(snapshot, args.get)
-        run_id = uuid4().hex
-        output = output_root / run_id
-        output.mkdir(parents=True, exist_ok=False)
-        destination = output / "checks.xlsx"
-        with NamedTemporaryFile(suffix=".xlsx", dir=output, delete=False) as temp:
-            temporary = Path(temp.name)
-        try:
-            export_results(temporary, snapshot, results, run_id, sha256(args.config.read_bytes()).hexdigest())
-            temporary.replace(destination)
-        finally:
-            temporary.unlink(missing_ok=True)
+        destination, code = run_checker(args.word, args.config, args.out, get_path=args.get,
+                                        report_excel=args.excel, notes_excel=args.notes)
         print(destination)
-        return 0 if results and all(r.status in {"PASS", "N_A"} for r in results) else 1
+        return code
     except (ValueError, OSError, KeyError, RuntimeError) as error:
         print(f"CATIE 错误: {error}", file=sys.stderr)
         return 2

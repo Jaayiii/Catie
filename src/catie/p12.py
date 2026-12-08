@@ -9,7 +9,7 @@ from openpyxl import load_workbook
 
 from .engines.expression import MissingFact, dependencies, evaluate
 from .money import parse_money
-from .studio import AuditedBalance, StatementFact, ZERO, _sheet_rows, _text, _flag
+from .studio import AuditedBalance, AdjustmentLine, StatementFact, ZERO, _sheet_rows, _text, _flag
 
 
 @dataclass(frozen=True)
@@ -21,7 +21,8 @@ class P12Row:
     sources: tuple[str, ...] = ()
 
 
-def _auxiliary(path: Path | None, balances: tuple[AuditedBalance, ...], period: str, scope: str):
+def _auxiliary(path: Path | None, balances: tuple[AuditedBalance, ...], period: str, scope: str,
+               approved_aje_lines: tuple[AdjustmentLine, ...]):
     if path is None:
         return {}, {}, {}
     book = load_workbook(path, read_only=True, data_only=True)
@@ -41,6 +42,31 @@ def _auxiliary(path: Path | None, balances: tuple[AuditedBalance, ...], period: 
             totals[key] = totals.get(key, ZERO) + amount
             value, sources = categories.get(category, (ZERO, []))
             categories[category] = (value + amount, [*sources, source])
+        approved = {(line.adj_id, line.line_id): line for line in approved_aje_lines}
+        used_adjustments = set()
+        for no, row in _configured_rows(book, "AuxiliaryAdjustments", ("adj_id", "line_id", "account_code", "dimension_id", "category", "debit", "credit")):
+            adj_id = _text(row["adj_id"], f"AuxiliaryAdjustments!{no}")
+            line_id = _text(row["line_id"], f"AuxiliaryAdjustments!{no}")
+            key = (adj_id, line_id)
+            if key in used_adjustments or key not in approved:
+                raise ValueError(f"AuxiliaryAdjustments!{no}: 调整行重复或未获批准")
+            used_adjustments.add(key)
+            line = approved[key]
+            account = _text(row["account_code"], f"AuxiliaryAdjustments!{no}")
+            dimension = _text(row["dimension_id"], f"AuxiliaryAdjustments!{no}", False)
+            category = _text(row["category"], f"AuxiliaryAdjustments!{no}")
+            debit = parse_money(row["debit"])
+            credit = parse_money(row["credit"])
+            if debit is None or credit is None or debit < 0 or credit < 0:
+                raise ValueError(f"AuxiliaryAdjustments!{no}: 借贷金额无效")
+            if (account, dimension, debit, credit) != (line.account_code, line.dimension_id, line.debit, line.credit):
+                raise ValueError(f"AuxiliaryAdjustments!{no}: 与批准 AJE 分录不一致")
+            if (account, dimension) not in totals:
+                raise ValueError(f"AuxiliaryAdjustments!{no}: 辅助台账缺少对应科目维度")
+            delta = debit - credit
+            totals[(account, dimension)] += delta
+            value, sources = categories.get(category, (ZERO, []))
+            categories[category] = (value + delta, [*sources, f"{digest}:AuxiliaryAdjustments!{no}", line.source_id])
         audited = {(balance.account_code, balance.dimension_id): balance for balance in balances}
         issues = {}
         for key, total in totals.items():
@@ -77,13 +103,14 @@ def _configured_rows(book, sheet: str, fields: tuple[str, ...]):
 
 def compile_p12(config_path: Path, base: tuple[StatementFact, ...],
                 balances: tuple[AuditedBalance, ...], auxiliary_path: Path | None,
-                period: str, scope: str, rje_items: dict[str, Decimal]):
+                period: str, scope: str, rje_items: dict[str, Decimal],
+                approved_aje_lines: tuple[AdjustmentLine, ...] = ()):
     """Return statement/note/parameter rows and explicit coverage issues."""
     book = load_workbook(config_path, read_only=True, data_only=True)
     try:
         if any(fact.item_code.startswith(("CF_", "EQ_")) for fact in base):
             raise ValueError("P1-2: CF/EQ 项目不能仅由 TB 科目映射生成")
-        categories, auxiliary_issues, external = _auxiliary(auxiliary_path, balances, period, scope)
+        categories, auxiliary_issues, external = _auxiliary(auxiliary_path, balances, period, scope, approved_aje_lines)
         values = {fact.item_code: fact.amount for fact in base}
         sources = {fact.item_code: fact.source_ids for fact in base}
         statement = [P12Row(fact.item_code, fact.amount, "READY", "", fact.source_ids) for fact in base]
@@ -192,6 +219,37 @@ def compile_p12(config_path: Path, base: tuple[StatementFact, ...],
             notes.append((key, P12Row(fact_code or ":".join(key), amount,
                                        status,
                                        reason, (*trace, f"NoteRules!{no}"))))
+            if amount is not None and fact_code and fact_code not in values:
+                values[fact_code] = amount
+                sources[fact_code] = trace
+        checks = []
+        seen_checks = set()
+        for no, row in _configured_rows(book, "StudioChecks", ("rule_id", "left_expr", "right_expr", "tolerance", "required")):
+            rule_id = _text(row["rule_id"], f"StudioChecks!{no}")
+            if rule_id in seen_checks:
+                raise ValueError(f"StudioChecks!{no}: 重复规则编号")
+            seen_checks.add(rule_id)
+            left_expr = _text(row["left_expr"], f"StudioChecks!{no}")
+            right_expr = _text(row["right_expr"], f"StudioChecks!{no}")
+            tolerance = parse_money(row["tolerance"])
+            if tolerance is None or tolerance < 0:
+                raise ValueError(f"StudioChecks!{no}: 容差无效")
+            required = _flag(row["required"], f"StudioChecks!{no}")
+            try:
+                deps = dependencies(left_expr) | dependencies(right_expr)
+                left = evaluate(left_expr, values)
+                right = evaluate(right_expr, values)
+            except MissingFact as error:
+                checks.append((rule_id, "SKIP" if required else "N_A", None, None, None,
+                               str(error), ""))
+                continue
+            except (ValueError, ZeroDivisionError) as error:
+                checks.append((rule_id, "ERROR", None, None, None, str(error), ""))
+                continue
+            difference = left - right
+            trace = ";".join(dict.fromkeys(source for dep in sorted(deps) for source in sources[dep]))
+            checks.append((rule_id, "PASS" if abs(difference) <= tolerance else "FAIL",
+                           str(left), str(right), str(difference), "", trace))
         params = []
         allowed = {"company_name", "period_start", "period_end", "report_number"}
         seen = set()
@@ -227,6 +285,6 @@ def compile_p12(config_path: Path, base: tuple[StatementFact, ...],
             bindings.append((binding_id, sheet, code, locator_type, locator,
                              _text(row["expected_label"], f"ExcelBindings!{no}", False), status,
                              "" if status == "READY" else "报表金额缺失"))
-        return tuple(statement), tuple(notes), tuple(params), auxiliary_issues, tuple(bindings)
+        return tuple(statement), tuple(notes), tuple(params), auxiliary_issues, tuple(bindings), tuple(checks)
     finally:
         book.close()

@@ -10,6 +10,7 @@ from catie.adapters.get_reader import check_get_mapping
 from catie.config import load_config
 from catie.engines.expression import MissingFact, dependencies, evaluate
 from catie.engines.tiein import execute_tiein
+from catie.engines.excel_tiein import check_excel_sources
 from catie.__main__ import main
 
 from test_checker import CONFIG
@@ -146,6 +147,39 @@ def test_wrong_document_binding_is_review(tmp_path):
     results = {r.rule_id: r for r in execute_tiein(parse_document(word), load_config(config))}
     assert results["NOTE"].status == "REVIEW"
     assert results["N001"].status == "SKIP"
+
+
+def test_checker_independently_compares_report_and_note_excels(tmp_path):
+    word, config = _inputs(tmp_path, note_amount="50")
+    book = load_workbook(config)
+    bindings = book["ExcelBindings"]
+    for col, name in ((9, "unit"), (10, "scope"), (11, "period")):
+        bindings.cell(1, col, name)
+    bindings.append(("EX_BS", "REPORT", "BS_CASH", "Data", "cell", "B2", "货币资金", True,
+                     "元", "合并", "2025-12-31"))
+    bindings.append(("EX_NOTE", "NOTES", "NOTE_CASH", "Data", "cell", "B2", "货币资金", True,
+                     "元", "合并", "2025-12-31"))
+    book.save(config)
+    sources = {}
+    for kind, amount in (("REPORT", 100), ("NOTES", 51)):
+        excel = Workbook()
+        sheet = excel.active
+        sheet.title = "Data"
+        sheet["A2"] = "货币资金"
+        sheet["B2"] = amount
+        path = tmp_path / f"{kind}.xlsx"
+        excel.save(path)
+        sources[kind] = path
+    results = {row.rule_id: row for row in check_excel_sources(parse_document(word), load_config(config), config, sources)}
+    assert results["EX_BS"].status == "PASS"
+    assert results["EX_NOTE"].status == "FAIL"
+    assert results["EX_NOTE"].difference == Decimal("-1")
+    excel = load_workbook(sources["REPORT"])
+    excel.active["B2"] = "=50+50"
+    excel.save(sources["REPORT"])
+    results = {row.rule_id: row for row in check_excel_sources(parse_document(word), load_config(config), config, sources)}
+    assert results["EX_BS"].status == "REVIEW"
+    assert "重算" in results["EX_BS"].reason
 
 
 def test_cli_exports_p03_rules(tmp_path):

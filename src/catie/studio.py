@@ -346,13 +346,16 @@ def build_facts(balances: tuple[AuditedBalance, ...], mappings: tuple[MappingRul
 
 
 def run_studio(tb_path: Path, adjustments_path: Path, config_path: Path, out: Path,
-               *, p12: bool = False, auxiliary_path: Path | None = None) -> Path:
+               *, p12: bool = False, auxiliary_path: Path | None = None,
+               statement_template: Path | None = None) -> Path:
     """Calculate once, then publish one independent run workbook."""
     project, columns, mappings = load_studio_config(config_path)
     tb = load_tb(tb_path, columns)
     headers, lines = load_adjustments(adjustments_path)
     balances, rje, rje_sources, trace = apply_adjustments(tb, headers, lines, project["period_id"])
     facts = build_facts(balances, mappings, rje, rje_sources)
+    if statement_template and not p12:
+        raise ValueError("四表模板须与 P1-2 一起使用")
     run_id = uuid4().hex
     destination = Path(out).resolve() / project["project_id"] / run_id
     destination.mkdir(parents=True, exist_ok=False)
@@ -376,8 +379,11 @@ def run_studio(tb_path: Path, adjustments_path: Path, config_path: Path, out: Pa
         adjustment_trace.append((run_id, project["project_id"], project["entity_id"], project["scope"], project["period_id"], *row))
     if p12:
         from .p12 import compile_p12
-        statement, notes, params, auxiliary_issues, bindings = compile_p12(
-            config_path, facts, balances, auxiliary_path, project["period_id"], project["scope"], rje)
+        accepted_aje = {header.adj_id for header in headers
+                        if header.kind == "AJE" and header.status == "APPROVED" and header.accepted}
+        statement, notes, params, auxiliary_issues, bindings, studio_checks = compile_p12(
+            config_path, facts, balances, auxiliary_path, project["period_id"], project["scope"], rje,
+            tuple(line for line in lines if line.adj_id in accepted_aje))
         coverage = book.create_sheet("P12Coverage")
         coverage.append(("area", "code", "status", "reason"))
         for sheet_name in ("BS", "IS", "CF", "EQ"):
@@ -416,6 +422,12 @@ def run_studio(tb_path: Path, adjustments_path: Path, config_path: Path, out: Pa
                 coverage.append(("parameter", row[0], row[2], "未批准或值缺失"))
         for missing in {"company_name", "period_start", "period_end", "report_number"} - {row[0] for row in params}:
             coverage.append(("parameter", missing, "REVIEW", "未提供已批准参数"))
+        check_sheet = book.create_sheet("StudioChecks")
+        check_sheet.append(("rule_id", "status", "left", "right", "difference", "reason", "source_ids"))
+        for check in studio_checks:
+            check_sheet.append(check)
+            if check[1] not in {"PASS", "N_A"}:
+                coverage.append(("check", check[0], check[1], check[5]))
     run_info = book.create_sheet("RunInfo")
     for key, value in (("run_id", run_id), ("project_id", project["project_id"]),
                        ("entity_id", project["entity_id"]), ("scope", project["scope"]),
@@ -425,12 +437,27 @@ def run_studio(tb_path: Path, adjustments_path: Path, config_path: Path, out: Pa
                        ("auxiliary_sha256", sha256(auxiliary_path.read_bytes()).hexdigest() if auxiliary_path else "")):
         run_info.append((key, value))
     target = destination / "studio.xlsx"
-    with NamedTemporaryFile(suffix=".xlsx", dir=destination, delete=False) as handle:
-        temporary = Path(handle.name)
+    statement_copy = destination / "statements.xlsx"
+    temporary = None
     try:
+        if statement_template:
+            if all(binding[6] == "READY" for binding in bindings):
+                from .adapters.statement_writer import write_statement_template
+                ready = {item.code: item.amount for item in statement if item.amount is not None}
+                _, has_formulas = write_statement_template(statement_template, statement_copy, bindings, ready)
+                if has_formulas:
+                    coverage.append(("template", "四表模板", "REVIEW", "含公式；需在 Excel 重算并核验计算值"))
+            else:
+                coverage.append(("template", "四表模板", "REVIEW", "绑定金额不完整，未写入模板"))
+        with NamedTemporaryFile(suffix=".xlsx", dir=destination, delete=False) as handle:
+            temporary = Path(handle.name)
         book.save(temporary)
         temporary.replace(target)
+    except Exception:
+        statement_copy.unlink(missing_ok=True)
+        raise
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
         book.close()
     return target

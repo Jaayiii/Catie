@@ -1,4 +1,12 @@
-# CATIE P0-1 至 P0-3
+# CATIE Checker、Linker 与 Studio
+
+三个入口可分别运行：
+
+- **Checker**：检查现成 Word 报告；可另给财务报表与附注 Excel，按 `ExcelBindings` 中 `direction=REPORT/NOTES` 的明确绑定核对。数值单元格可比较；公式单元格须先经 Office 重算，当前静态检查标 `REVIEW`。输出 `checks.xlsx` 和表格、行列坐标。
+- **Linker**：从现有 Excel 底稿经 Office COM 重算取值，写入 Word 模板副本；可选提供四表 Excel 模板，另存 `statements.xlsx`。两种模板均不覆盖原件。Word 写回仍须在真实 Office 环境验收格式。
+- **Studio**：输入 TB、调整及可选辅助台账，生成审定数、四表与附注草稿；`StudioChecks` 可配置审定报表与附注的算术勾稽规则，缺失与差异写入覆盖清单。可选 SQLite 归档和版本比较。
+
+桌面程序现分别提供 Checker、Linker、Studio 入口；并不要求每个项目从 TB 开始走完整流程。
 
 独立 Word 报告表格检查器。输出是待人工复核的检查工作簿，不是正式审计结论。
 
@@ -20,7 +28,11 @@ python -m pip install -e ".[dev]"
 python -m pytest -q
 python -m catie check --word fixtures/synthetic_report.docx --config fixtures/synthetic_config.xlsx --out workspace/demo
 python -m catie check --word 报告.docx --config config.xlsx --get 报告_GET.xlsx --out workspace/demo
+python -m catie check --word 报告.docx --excel 财务报表.xlsx --notes 附注.xlsx --config config.xlsx --out workspace/check
+python -m catie link --excel 审计底稿.xlsx --word 报告模板.docx --statement-template 四表模板.xlsx --config config.xlsx --out workspace/link
 ```
+
+Checker 的 `ExcelBindings` 核对行设 `direction=REPORT` 或 `NOTES`，并补充 `unit`（元/万元）、`scope`、`period` 列；它们须与对应 `WordBindings` 的口径一致。Linker 从 `direction=read` 取得底稿金额，可用 `direction=write` 将同一金额写入四表 Excel 模板副本。`StudioChecks` 可选列为 `rule_id,left_expr,right_expr,tolerance,required`，表达式只支持金额变量和基本四则运算，不执行用户代码。
 
 每次运行在输出目录下新建 `run_id/checks.xlsx`，包括 `Summary`、`Results`、`Coverage`、`Trace`、`RunInfo`。退出码：`0` 全部适用检查通过；`1` 有失败、跳过或待复核；`2` 输入或运行错误。禁用规则记为 `N_A` 并说明原因。合成样例故意包含错误，退出码应为 `1`。可在 `fixtures/` 目录不存在同名文件时运行 `python fixtures/generate.py` 重建样例。
 
@@ -35,7 +47,7 @@ python -m catie check --word 报告.docx --config config.xlsx --get 报告_GET.x
 - `CheckRules` 支持 `TIE_IN`、`CROSS_PERIOD` 的受限十进制算术以及 `TEXT` 的正文文字存在性检查。表达式只允许变量、数字、加减乘除和正负号，不执行用户代码。缺金额为 `SKIP`，除零为 `ERROR`。
 - 可选 `--get` 只读检查 `_JaaayiiWordMap` 映射到 Word 原始表序号及首格表头，结果类别为 `SOURCE_MAP`；它不参与财务检查覆盖率，也不把 Get 表当作独立审计证据。
 
-## 未实现与限制
+## P0-3 当时未实现与限制
 
 本轮未实现旧版 `.xls` 试算平衡表取数、Get 表公式重算或金额作为独立来源、Word 写回、审计调整、GUI 或 COM。`TEXT` 目前只核对配置文字是否出现在正文段落，不判断企业名称、附注编号等复杂语义。正文外的页眉页脚、文本框、修订、域和嵌套表格仅登记覆盖缺口；无 Word 分页坐标。表格识别依赖显式配置和完全匹配的标签。空白/破折号始终为缺失，不推断结构性零。参考模板未经人工确认绑定和口径，不能据此宣称其金额检查通过。
 
@@ -74,14 +86,41 @@ python -m catie studio --tb tb.xlsx --adjustments adjustments.xlsx --config conf
 
 ## P1-2 开发进度
 
-在 `studio` 命令加 `--p12` 可生成附注行、四表数据草稿、Excel 目标绑定计划和批准的报告参数。辅助台账可通过 `--auxiliary auxiliary.xlsx` 提供：
+在 `studio` 命令加 `--p12` 可生成附注行、四表数据草稿、Excel 目标绑定计划和批准的报告参数。辅助台账可通过 `--auxiliary auxiliary.xlsx` 提供，四表模板可通过 `--statement-template template.xlsx` 提供：
 
 ```powershell
-python -m catie studio --tb tb.xlsx --adjustments adjustments.xlsx --config config.xlsx --auxiliary auxiliary.xlsx --p12 --out workspace/studio
+python -m catie studio --tb tb.xlsx --adjustments adjustments.xlsx --config config.xlsx --auxiliary auxiliary.xlsx --statement-template template.xlsx --p12 --out workspace/studio
 ```
 
 `auxiliary.xlsx` 的 `Auxiliary` 表列为 `account_code,dimension_id,category,amount`，各科目维度的台账合计须与审定余额相符；不符时相关 AUX 附注留空并标记 `SKIP/REVIEW`。若本次有报表层 RJE，在未建立台账衔接前 AUX 附注也标记 `SKIP`。可选 `SourceFacts` 表列为 `fact_code,period,scope,amount,source_type`，现金流项目须用 `CASH_FLOW_LEDGER`，权益变动项目须用 `EQUITY_LEDGER`，其他已批准底稿用 `APPROVED_WORKPAPER`。期间和单体/合并范围必须与项目一致。CF/EQ 不允许仅由 TB 科目映射生成。
 
+若辅助台账为调整前金额，可增加 `AuxiliaryAdjustments` 工作表，列为 `adj_id,line_id,account_code,dimension_id,category,debit,credit`。每行必须一对一对应本次已批准并纳入的 AJE 分录；系统将借减贷计入指定台账类别，随后重新核对科目维度合计。未批准、重复或金额不一致的行会阻断生成。
+
 配置中的 `StatementRules` 可用受限算术表达式计算同一期间的派生项目，并检测循环依赖。`NoteRules` 支持 `FACT`、`TB`（如 `prefix=1001;measure=closing_audited`）、`AUX`（如 `category=restricted`）、`EXPR`；`EXCEL` 等尚未接入的来源在 `NoteRows/P12Coverage` 明示 `SKIP`。`ExcelBindings` 中 `direction=write`、`sheet=BS/IS/CF/EQ` 的目标写入 `StatementBindings` 计划；四张同名工作表保存已确认来源的金额。`ReportParameters` 只接受经批准的 `company_name`、`period_start`、`period_end`、`report_number`，缺少或未批准则标记 `REVIEW`。有必需项缺失或待复核时 CLI 退出码为 `1`，文件仍保留供复核。
 
-当前是**数据草稿和绑定计划**：尚未把四表金额写入真实事务所模板，也未更新 Word 审计报告；原有 P0-4 Office COM 环境限制仍在。现金流、权益变动、附注专业口径及真实目标定位须用批准台账与模板另行验收。合成联动测试在 `tests/test_p11.py`，本轮全套测试 **33 passed**。
+提供四表模板时，仅在所有写入绑定金额齐全后复制并写入 `statements.xlsx`；原模板不被修改。写入前检查目标唯一、标签匹配、非公式单元格、非合并格非首格和 Excel 数值精度；保存后重开核对写入金额，保留原有样式。含公式的模板会设置下次打开时完整重算，并在 `P12Coverage` 标记 `REVIEW`；本程序不把未重算的公式缓存当作已验收结果。外部链接模板被拒绝，需先确认刷新策略。
+
+当前仍未在真实事务所模板上验收四表定位和 Excel 重算，也未把批准的参数写入 Word 审计报告；原有 P0-4 Office COM 环境限制仍在。现金流、权益变动和附注专业口径须用批准台账另行验收。合成联动测试在 `tests/test_p11.py`，本轮全套测试 **35 passed**。
+
+## P2：归档、版本比较、桌面界面和便携安装包
+
+`studio` 可加 `--db workspace/catie.sqlite3`，将本次结果归档。也可单独执行：
+
+```powershell
+python -m catie archive --workbook workspace/studio/demo/<run_id>/studio.xlsx --db workspace/catie.sqlite3
+python -m catie diff --db workspace/catie.sqlite3 --project demo --before <run_id_1> --after <run_id_2>
+```
+
+SQLite 按项目、主体、范围和期间隔离运行记录，同一 `run_id` 不能覆盖；金额以十进制文本保存。版本比较显示新增、删除及金额差异，缺失金额不会当零。归档含输入文件哈希、来源坐标和 P1-2 覆盖记录。
+
+安装桌面开发依赖后可运行 `catie-gui` 或 `python -m catie.gui`。界面支持生成 Studio 草稿、可选归档、列出项目运行及比较两次版本。桌面流程仍输出待复核草稿，显示 P1-2 待复核项数量。
+
+Windows 构建命令：`powershell -ExecutionPolicy Bypass -File tools\build_windows.ps1`。生成 `dist/CATIE-Portable.zip`。**先完整解压 ZIP**，再双击顶层的 `install.cmd` 安装到用户目录并创建开始菜单快捷方式；也可直接运行解压后 `CATIE/CATIE.exe`。不要运行 `build/CATIE/CATIE.exe`，那是缺少依赖 DLL 的构建中间文件；构建脚本现已在成功打包后清理它。目标机器无需另装 Python。2026-12-08 构建的安装包约 68 MB，已从解压后的 ZIP 启动 EXE，并完成本机安装、快捷方式检查和卸载往返测试；尚未在另一台仅安装 Office 的机器上验收。PySide6 离屏界面与多项目归档回归测试均通过，本轮全套 **37 passed**。
+
+阶段边界：真实 Office COM 重算、真实四表模板视觉核对及 Word 审计报告参数写回仍未验收。桌面安装包不包含 Office，涉及 Office 操作时仍依赖目标机器的 Word/Excel。
+
+## 三工具独立运行补充（2026-12-08）
+
+桌面首页分为 Checker、Linker、Studio 三个入口。Checker 可直接接收已完成的 Word、财务报表 Excel 和附注 Excel；新 `REPORT/NOTES` 绑定比较金额并记录 Word 坐标及 Excel 单元格。公式单元格在未经过 Office 重算前标记 `REVIEW`。Linker 可同时输出 Word 草稿及可选的四表 Excel 模板副本，任一输出失败会清理本次草稿。Studio 新增 `StudioChecks` 和可追溯的 `AuxiliaryAdjustments`，把报表与附注的勾稽、台账调整写入草稿与覆盖清单。三项工作流共享 CLI 与 GUI 入口，互不要求先运行其他工具。本轮合成回归为 **41 passed**，并重建了包含 `pywin32` 的便携包。
+
+本轮仍未在真实事务所 Word/Excel 模板上完成 Linker 的 COM 写回、格式与重算验收；Studio 也尚未自动形成完整的动态附注和审计报告 Word 成稿。所有输出仍按待复核草稿处理。

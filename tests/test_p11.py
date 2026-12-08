@@ -152,6 +152,9 @@ def _p12_config(config_path):
     parameters.append(("period_start", "2026-01-01", "yes"))
     parameters.append(("period_end", "2026-12-31", "yes"))
     parameters.append(("report_number", "DEMO-1", "yes"))
+    checks = book.create_sheet("StudioChecks")
+    checks.append(("rule_id", "left_expr", "right_expr", "tolerance", "required"))
+    checks.append(("CASH_NOTE", "BS_CASH", "CASH_RESTRICTED+120", "0.01", "yes"))
     book.save(config_path)
 
 
@@ -191,6 +194,7 @@ def test_p12_notes_four_statements_and_report_parameters(tmp_path):
         assert list(book["NoteRows"].values)[1][4:6] == ("30", "READY")
         assert list(book["CF"].values)[1][1] == "10"
         assert list(book["EQ"].values)[1][1] == "5"
+        assert list(book["StudioChecks"].values)[1][1] == "PASS"
     finally:
         book.close()
 
@@ -248,6 +252,110 @@ def test_p12_rje_requires_auxiliary_linkage(tmp_path):
         assert note[5] == "SKIP" and "RJE" in note[6]
     finally:
         book.close()
+
+
+def test_p12_studio_check_reports_difference(tmp_path):
+    config_path, tb_path, adjustment_path = _files(tmp_path)
+    _disable_rje(adjustment_path)
+    _p12_config(config_path)
+    auxiliary_path = tmp_path / "auxiliary.xlsx"
+    _auxiliary(auxiliary_path)
+    book = load_workbook(auxiliary_path)
+    book["Auxiliary"]["D2"] = 31
+    book["Auxiliary"]["D3"] = 119
+    book.save(auxiliary_path)
+    output = run_studio(tb_path, adjustment_path, config_path, tmp_path / "out", p12=True,
+                        auxiliary_path=auxiliary_path)
+    result = load_workbook(output, read_only=True, data_only=True)
+    try:
+        assert list(result["StudioChecks"].values)[1][1] == "FAIL"
+        assert any(row[0] == "check" and row[2] == "FAIL" for row in list(result["P12Coverage"].values)[1:])
+    finally:
+        result.close()
+
+
+def test_p12_auxiliary_adjustment_tracks_approved_aje(tmp_path):
+    config_path, tb_path, adjustment_path = _files(tmp_path)
+    _disable_rje(adjustment_path)
+    _p12_config(config_path)
+    auxiliary_path = tmp_path / "auxiliary.xlsx"
+    _auxiliary(auxiliary_path)
+    auxiliary = load_workbook(auxiliary_path)
+    auxiliary["Auxiliary"]["D2"] = 20
+    adjustments = auxiliary.create_sheet("AuxiliaryAdjustments")
+    adjustments.append(("adj_id", "line_id", "account_code", "dimension_id", "category", "debit", "credit"))
+    adjustments.append(("A1", "1", "001001", "", "restricted", 10, 0))
+    auxiliary.save(auxiliary_path)
+    output = run_studio(tb_path, adjustment_path, config_path, tmp_path / "out", p12=True,
+                        auxiliary_path=auxiliary_path)
+    book = load_workbook(output, read_only=True, data_only=True)
+    try:
+        assert list(book["NoteRows"].values)[1][4:6] == ("30", "READY")
+        assert list(book["StudioChecks"].values)[1][1] == "PASS"
+        assert list(book["P12Coverage"].values) == [("area", "code", "status", "reason")]
+    finally:
+        book.close()
+    auxiliary = load_workbook(auxiliary_path)
+    auxiliary["AuxiliaryAdjustments"]["A3"] = "A2"
+    auxiliary["AuxiliaryAdjustments"]["B3"] = "1"
+    auxiliary["AuxiliaryAdjustments"]["C3"] = "001001"
+    auxiliary["AuxiliaryAdjustments"]["E3"] = "restricted"
+    auxiliary["AuxiliaryAdjustments"]["F3"] = 1000
+    auxiliary["AuxiliaryAdjustments"]["G3"] = 0
+    auxiliary.save(auxiliary_path)
+    with pytest.raises(ValueError, match="未获批准"):
+        run_studio(tb_path, adjustment_path, config_path, tmp_path / "out", p12=True,
+                   auxiliary_path=auxiliary_path)
+
+
+def test_p12_writes_statement_template_copy_and_preserves_formula(tmp_path):
+    config_path, tb_path, adjustment_path = _files(tmp_path)
+    _disable_rje(adjustment_path)
+    _p12_config(config_path)
+    auxiliary_path = tmp_path / "auxiliary.xlsx"
+    _auxiliary(auxiliary_path)
+    template_path = tmp_path / "template.xlsx"
+    template = Workbook()
+    template.active.title = "BS"
+    for name, code in (("BS", "BS_CASH"), ("IS", "IS_REVENUE"), ("CF", "CF_NET"), ("EQ", "EQ_CHANGE")):
+        sheet = template[name] if name in template else template.create_sheet(name)
+        sheet["A2"] = code
+        sheet["B2"] = 0
+        sheet["B2"].number_format = "#,##0.00"
+        sheet["C3"] = "=1+1"
+    template.save(template_path)
+    output = run_studio(tb_path, adjustment_path, config_path, tmp_path / "out", p12=True,
+                        auxiliary_path=auxiliary_path, statement_template=template_path)
+    result = load_workbook(output.parent / "statements.xlsx", data_only=False)
+    original = load_workbook(template_path, data_only=False)
+    try:
+        assert result["BS"]["B2"].value == 150
+        assert result["CF"]["B2"].value == 10
+        assert result["BS"]["B2"].number_format == "#,##0.00"
+        assert result["BS"]["C3"].value == "=1+1"
+        assert original["BS"]["B2"].value == 0
+    finally:
+        result.close()
+        original.close()
+
+
+def test_p12_rejects_formula_overwrite(tmp_path):
+    config_path, tb_path, adjustment_path = _files(tmp_path)
+    _disable_rje(adjustment_path)
+    _p12_config(config_path)
+    auxiliary_path = tmp_path / "auxiliary.xlsx"
+    _auxiliary(auxiliary_path)
+    template_path = tmp_path / "template.xlsx"
+    template = Workbook()
+    template.active.title = "BS"
+    for name, code in (("BS", "BS_CASH"), ("IS", "IS_REVENUE"), ("CF", "CF_NET"), ("EQ", "EQ_CHANGE")):
+        sheet = template[name] if name in template else template.create_sheet(name)
+        sheet["A2"] = code
+        sheet["B2"] = "=1+1" if name == "BS" else 0
+    template.save(template_path)
+    with pytest.raises(ValueError, match="禁止覆盖公式"):
+        run_studio(tb_path, adjustment_path, config_path, tmp_path / "out", p12=True,
+                   auxiliary_path=auxiliary_path, statement_template=template_path)
 
 
 def test_p12_cli_returns_review_code_for_missing_four_table_sources(tmp_path):

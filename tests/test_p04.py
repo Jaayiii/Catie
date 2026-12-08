@@ -3,7 +3,7 @@
 from decimal import Decimal
 
 import pytest
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from catie.adapters import office_com
 from catie.linker import load_link_bindings
@@ -141,3 +141,33 @@ def test_word_com_saves_reopens_and_verifies_rounded_value(monkeypatch, tmp_path
                                     {"CASH": Decimal("125.505")}, [binding])
     assert result == {"W1": "125.51"}
     assert len(app.opened) == 2 and all(item.closed for item in app.opened) and app.quit
+
+
+def test_linker_can_emit_word_and_statement_drafts_without_overwriting_inputs(monkeypatch, tmp_path):
+    from catie import linker
+    from catie.workflows import run_linker
+
+    config = tmp_path / "config.xlsx"
+    _config(config)
+    book = load_workbook(config)
+    book["ExcelBindings"].append(("W_BS", "write", "CASH", "BS", "cell", "B2", "货币资金", "yes"))
+    book.save(config)
+    source = tmp_path / "source.xlsx"
+    Workbook().save(source)
+    word = tmp_path / "template.docx"
+    word.write_bytes(b"mock template")
+    statement_template = tmp_path / "statement_template.xlsx"
+    statement = Workbook()
+    statement.active.title = "BS"
+    statement.active["A2"] = "货币资金"
+    statement.save(statement_template)
+    monkeypatch.setattr(linker, "read_excel_facts", lambda *_: {"CASH": Decimal("123")})
+    monkeypatch.setattr(linker, "update_word", lambda _template, output, *_: output.write_bytes(b"mock draft"))
+    output = run_linker(source, word, config, tmp_path / "out", statement_template)
+    assert output.read_bytes() == b"mock draft"
+    result = load_workbook(output.parent / "statements.xlsx")
+    try:
+        assert result["BS"]["B2"].value == 123
+    finally:
+        result.close()
+    assert word.read_bytes() == b"mock template"

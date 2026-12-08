@@ -11,6 +11,12 @@ dependencies = ["python-docx>=1.1", "openpyxl>=3.1"]
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 office = ["pywin32>=306; platform_system == 'Windows'"]
+gui = ["PySide6-Essentials>=6.7"]
+package = ["PyInstaller>=6.10", "PySide6-Essentials>=6.7", "pywin32>=306; platform_system == 'Windows'"]
+
+[project.scripts]
+catie = "catie.__main__:main"
+catie-gui = "catie.gui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

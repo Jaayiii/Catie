@@ -5,6 +5,7 @@ from pathlib import Path
 from openpyxl import load_workbook
 
 from .adapters.office_com import ExcelBinding, WriteBinding, read_excel_facts, update_word
+from .adapters.statement_writer import write_statement_template
 
 
 def _rows(book, sheet: str, fields: tuple[str, ...]):
@@ -72,7 +73,30 @@ def load_link_bindings(config: Path, template: Path) -> tuple[tuple[ExcelBinding
         book.close()
 
 
-def link(excel_path: Path, template: Path, config: Path, output: Path) -> dict[str, str]:
+def load_statement_write_bindings(config: Path, facts: dict):
+    book = load_workbook(config, read_only=True, data_only=True)
+    try:
+        bindings = []
+        for number, row in _rows(book, "ExcelBindings", ("binding_id", "direction", "fact_code", "sheet", "locator_type", "locator", "expected_label", "required")):
+            if row["direction"].lower() != "write":
+                continue
+            if row["sheet"] not in {"BS", "IS", "CF", "EQ"}:
+                raise ValueError(f"ExcelBindings!{number}: 四表名称无效")
+            status = "READY" if row["fact_code"] in facts else "SKIP"
+            bindings.append((row["binding_id"], row["sheet"], row["fact_code"], row["locator_type"],
+                             row["locator"], row["expected_label"], status,
+                             "" if status == "READY" else "来源金额缺失"))
+        return tuple(bindings)
+    finally:
+        book.close()
+
+
+def link(excel_path: Path, template: Path, config: Path, output: Path,
+         statement_template: Path | None = None) -> dict[str, str]:
     excel_bindings, word_bindings = load_link_bindings(config, template)
     facts = read_excel_facts(excel_path, excel_bindings)
-    return update_word(template, output, facts, word_bindings)
+    rendered = update_word(template, output, facts, word_bindings)
+    if statement_template:
+        bindings = load_statement_write_bindings(config, facts)
+        write_statement_template(statement_template, output.parent / "statements.xlsx", bindings, facts)
+    return rendered
