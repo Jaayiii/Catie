@@ -6,7 +6,7 @@ from zipfile import ZipFile
 from openpyxl import Workbook, load_workbook
 
 from catie.bindings import confirm_location, suggest_locations
-from catie.light import FAIL, NA, PASS, SKIP, _number, check
+from catie.light import FAIL, NA, PASS, SKIP, UNFILLED, _number, check
 
 
 def make_books(root, *, wrong=False, blank=False, duplicate=False, formula=False, unit="元"):
@@ -73,7 +73,8 @@ def test_normal_units_export_and_coverage(tmp_path):
     book = load_workbook(output)
     assert book["Results"]["J2"].hyperlink is not None
     assert str((tmp_path / "get.xlsx").resolve().as_posix()) in book["Results"]["J2"].hyperlink.target
-    assert ("未配置附注", "未配置", "未设置数据定位") in list(book["Coverage"].values)
+    assert any(row[0] == "未配置附注" and row[1] == "未配置"
+               and "未设置数据定位" in row[2] for row in book["Coverage"].values)
     book.close()
 
 
@@ -84,6 +85,44 @@ def test_wrong_total_and_blank(tmp_path):
     _, result = run(tmp_path, blank=True)
     assert result["CAST"].status == SKIP
     assert result["TIE"].status == SKIP
+    assert "附注数据缺失" in result["TIE"].reason
+
+
+def test_zero_report_and_blank_note_pending(tmp_path):
+    get, report, rules = make_books(tmp_path, blank=True)
+    book = load_workbook(report)
+    book["资产负债表"]["B2"] = 0
+    book.save(report)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    assert {item.rule_id: item.status for item in results}["TIE"] == UNFILLED
+
+
+def test_explicit_blank_zero_and_special_sheet_reference(tmp_path):
+    get, report, rules = make_books(tmp_path)
+    book = load_workbook(get)
+    ws = book["附注一"]
+    ws.title = "附注（一）_2"
+    ws["B3"] = None
+    ws["B5"] = 1000
+    book.save(get)
+    book = load_workbook(rules)
+    loc = book["02_数据定位"]
+    loc["C2"] = "附注（一）_2"
+    loc["D2"] = "B5"
+    cast = book["03_纵横向检查"]
+    cast["B2"] = "附注（一）_2"
+    cast["E2"] = "SUM('附注（一）_2'!B2:B3)"
+    cast["J1"] = "空白明细处理"
+    cast["J2"] = "按零"
+    tie = book["04_勾稽检查"]
+    tie["C2"] = 'CELL("GET","附注（一）_2","B5")'
+    tie["D2"] = "N_TOTAL"
+    tie["G2"] = "同一报表口径，待复核说明"
+    book.save(rules)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    status = {item.rule_id: item.status for item in results}
+    assert status["CAST"] == PASS
+    assert status["TIE"] == PASS
 
 
 def test_formula_cache_and_duplicate_locator(tmp_path):
@@ -191,6 +230,33 @@ def test_auto_cast_skips_included_detail(tmp_path):
     auto = next(item for item in results if item.rule_id == "AUTO:未配置附注!B5")
     assert auto.status == PASS
     assert auto.left == Decimal("300")
+
+
+def test_optional_rule_explanation_overrides_and_exports(tmp_path):
+    get, report, rules = make_books(tmp_path)
+    book = load_workbook(rules)
+    sheet = book["03_纵横向检查"]
+    columns = ("核对对象", "规则说明", "左侧含义", "右侧含义", "目标位置", "来源位置", "修改建议")
+    values = ("现金附注期末", "逐项相加核对合计", "明细求和", "披露合计", "附注一!B5", "附注一!B2:B3", "复核附注合计")
+    for index, (header, value) in enumerate(zip(columns, values), 10):
+        sheet.cell(1, index, header)
+        sheet.cell(2, index, value)
+    book.save(rules)
+    output, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    cast = next(item for item in results if item.rule_id == "CAST")
+    assert (cast.object_name, cast.logic, cast.left_meaning, cast.right_meaning) == values[:4]
+    assert cast.edit_location == values[4]
+    assert cast.source_location.startswith(values[5] + "（实际取数：")
+    assert "附注一!B5" in cast.source_location
+    assert cast.suggestion == values[6]
+    saved = load_workbook(output, read_only=True, data_only=True)
+    headers = list(next(saved["Results"].values))
+    assert headers[10:17] == ["核对对象", "逻辑说明", "左侧含义", "右侧含义", "修改位置", "来源位置", "修改建议"]
+    exported = list(saved["Results"].values)[1][10:17]
+    assert exported[:5] == values[:5]
+    assert exported[5] == cast.source_location
+    assert exported[6] == values[6]
+    saved.close()
 
 
 def test_candidate_confirmation_and_scope_isolation(tmp_path):

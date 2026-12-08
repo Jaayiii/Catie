@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import sys
 
-from .light import FAIL, SKIP, check
+from .light import FAIL, SKIP, UNFILLED, check
 
 
 def main(argv=None):
@@ -25,7 +25,7 @@ def main(argv=None):
                                 report_scope=args.report_scope,
                                 tolerance=tolerance, recalculate=False if args.no_recalculate else None)
         print(output)
-        return 1 if any(item.status in {FAIL, SKIP} for item in results) else 0
+        return 1 if any(item.status in {FAIL, SKIP, UNFILLED} for item in results) else 0
     except (ValueError, OSError, KeyError, RuntimeError, InvalidOperation) as error:
         print(f"CATIE 错误: {error}", file=sys.stderr)
         return 2

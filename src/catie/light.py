@@ -1,7 +1,7 @@
 """Read-only Excel GET/report checker driven by CATIE检查规则.xlsx."""
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
@@ -17,7 +17,7 @@ from .money import parse_money
 
 
 SHEETS = ("01_基础参数", "02_数据定位", "03_纵横向检查", "04_勾稽检查", "05_自动识别")
-PASS, FAIL, SKIP, NA = "通过", "异常", "无法检查", "不适用"
+PASS, FAIL, SKIP, UNFILLED, NA = "通过", "异常", "无法检查", "未填写/待确认", "不适用"
 
 
 @dataclass(frozen=True)
@@ -42,10 +42,25 @@ class Result:
     difference: Decimal | None = None
     reason: str = ""
     sources: tuple[Source, ...] = ()
+    object_name: str = ""
+    logic: str = ""
+    left_meaning: str = ""
+    right_meaning: str = ""
+    edit_location: str = ""
+    source_location: str = ""
+    suggestion: str = ""
+    current_amount: Decimal | None = None
+    expected_amount: Decimal | None = None
 
 
 class Unavailable(ValueError):
     pass
+
+
+class MissingValue(Unavailable):
+    def __init__(self, source):
+        self.source = source
+        super().__init__(f"金额缺失: {source.label()}")
 
 
 def _rows(book, sheet):
@@ -168,7 +183,7 @@ class ExcelSource:
         cell = self.formulas[source.sheet][source.address]
         return "%" in cell.number_format or isinstance(cell.value, str) and cell.value.strip().endswith(("%", "％"))
 
-    def cell(self, sheet: str, address: str, unit: Decimal):
+    def cell(self, sheet: str, address: str, unit: Decimal, *, blank_zero=False):
         if sheet not in self.formulas:
             raise Unavailable(f"工作表不存在: {sheet}")
         try:
@@ -179,16 +194,19 @@ class ExcelSource:
             raise Unavailable("定位目标不是单个单元格")
         formula = self.formulas[sheet].cell(top, left)
         value = self.values[sheet].cell(top, left)
-        if formula.data_type == "f" and not self.recalculated:
-            raise Unavailable(self.recalc_error or "公式尚未经 Excel COM 重算")
+        origin = Source(self.kind, self.original, sheet, address)
+        if formula.data_type == "f" and value.value is None:
+            raise Unavailable(f"公式缓存缺失: {origin.label()}; {self.recalc_error}")
         try:
             amount = _number(value.value)
         except ValueError as error:
             raise Unavailable(f"金额无效 {sheet}!{address}: {error}") from error
         if amount is None:
-            raise Unavailable(f"金额缺失: {sheet}!{address}")
+            if blank_zero:
+                return Decimal(0), origin
+            raise MissingValue(origin)
         is_ratio = (isinstance(value.value, str) and value.value.strip().endswith(("%", "％"))) or "%" in formula.number_format
-        return amount * (Decimal(1) if is_ratio else unit), Source(self.kind, self.original, sheet, address)
+        return amount * (Decimal(1) if is_ratio else unit), origin
 
 
 def _locate(source: ExcelSource, row, search_limit=10000):
@@ -241,10 +259,11 @@ def _locate(source: ExcelSource, row, search_limit=10000):
     return sheet, ws.cell(rows[0], cols[0]).coordinate
 
 
-_SUM = re.compile(r"SUM\(\s*((?:[^():+*/\s]+!)?\$?[A-Z]{1,3}\$?\d+:\$?[A-Z]{1,3}\$?\d+)\s*\)", re.I)
+_SUM = re.compile(r"SUM\(\s*(((?:(?:GET|REPORT)!)?(?:'[^']+'|[^!: +*/\s]+)!)?\$?[A-Z]{1,3}\$?\d+:\$?[A-Z]{1,3}\$?\d+)\s*\)", re.I)
 
 
-def _expression(expression: str, facts, sources, default_kind: str, default_sheet: str, units):
+def _expression(expression: str, facts, sources, default_kind: str, default_sheet: str, units,
+                *, blank_zero=False):
     if len(expression) > 512:
         raise Unavailable("表达式过长")
     prepared = _SUM.sub(lambda match: f'SUM_RANGE("{match.group(1)}")', expression)
@@ -260,6 +279,13 @@ def _expression(expression: str, facts, sources, default_kind: str, default_shee
         if isinstance(node, ast.Constant) and type(node.value) in (int, float):
             return Decimal(str(node.value))
         if isinstance(node, ast.Name):
+            if re.fullmatch(r"[A-Z]{1,3}\d+", node.id, re.I):
+                if units[default_kind] is None:
+                    raise Unavailable("金额单位未确认")
+                value, origin = sources[default_kind].cell(default_sheet, node.id.upper(),
+                                                            units[default_kind], blank_zero=blank_zero)
+                traces.append(origin)
+                return value
             if node.id not in facts:
                 raise Unavailable(f"缺少数据编码: {node.id}")
             value, source = facts[node.id]
@@ -286,8 +312,12 @@ def _expression(expression: str, facts, sources, default_kind: str, default_shee
                 sheet = sheet.strip("'")
             else:
                 sheet, area = default_sheet, reference
-            source = sources[default_kind]
-            if units[default_kind] is None:
+            kind = default_kind
+            if sheet.startswith(("GET!", "REPORT!")):
+                kind, sheet = sheet.split("!", 1)
+                sheet = sheet.strip("'")
+            source = sources[kind]
+            if units[kind] is None:
                 raise Unavailable("金额单位未确认")
             if sheet not in source.formulas:
                 raise Unavailable(f"SUM 工作表不存在: {sheet}")
@@ -303,12 +333,19 @@ def _expression(expression: str, facts, sources, default_kind: str, default_shee
                     raise Unavailable("SUM 区间包含小计/合计，须明确明细范围")
                 for col in range(left, right + 1):
                     cell = source.formulas[sheet].cell(row, col)
-                    if cell.value is None:
-                        raise Unavailable(f"SUM 明细金额为空: {sheet}!{cell.coordinate}")
-                    value, origin = source.cell(sheet, cell.coordinate, units[default_kind])
+                    value, origin = source.cell(sheet, cell.coordinate, units[kind], blank_zero=blank_zero)
                     total += -abs(value) if label.startswith("减") else value
                     traces.append(origin)
             return total
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "CELL" and not node.keywords and len(node.args) == 3
+                and all(isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in node.args)):
+            kind, sheet, address = (arg.value for arg in node.args)
+            if kind not in sources or units[kind] is None:
+                raise Unavailable("CELL 文件类型或金额单位无效")
+            value, origin = sources[kind].cell(sheet, address, units[kind], blank_zero=blank_zero)
+            traces.append(origin)
+            return value
         raise Unavailable("表达式含不允许的运算")
 
     result = visit(tree.body)
@@ -363,9 +400,10 @@ def _auto_cast(source: ExcelSource, sheet: str, unit: Decimal | None, tolerance:
 
 
 def _scope_allowed(row, params, report_scope):
-    selected = _text(report_scope)
-    configured = _text(row.get("报表范围"))
-    base = _text(params.get("报表范围"))
+    canonical = lambda value: "母公司" if _text(value) == "单体" else _text(value)
+    selected = canonical(report_scope)
+    configured = canonical(row.get("报表范围"))
+    base = canonical(params.get("报表范围"))
     if selected and configured:
         return selected == configured
     if selected and base and base != "待确认":
@@ -384,17 +422,81 @@ def _issue_status(reason):
         return "重复匹配"
     if "公式" in reason or "Excel COM" in reason:
         return "公式问题"
-    if "金额缺失" in reason or "金额无效" in reason:
+    if "金额缺失" in reason:
+        return UNFILLED
+    if "金额无效" in reason:
         return "金额问题"
     if "单位" in reason or "口径" in reason or "报表范围" in reason:
         return "口径未确认"
     return "定位失败"
 
 
+def _position(row):
+    if not row:
+        return ""
+    sheet, cell = _text(row.get("工作表")), _text(row.get("单元格"))
+    return f"{sheet}!{cell}" if sheet and cell else ""
+
+
+def _describe_result(item, sheet_name, rule, locations, related_items):
+    """Attach reviewer-facing text without changing calculation or status."""
+    is_cast = sheet_name == SHEETS[2]
+    target = _text(rule.get("目标数据编码") or rule.get("目标单元格")) if is_cast else _text(rule.get("右侧表达式"))
+    target_row = locations.get(target)
+    linked = related_items.get(target, "") if is_cast else ""
+    if is_cast:
+        period = next((word for word in ("期末", "期初", "本期", "上期") if word in linked), "")
+        subject = linked.replace(" ", "").replace(period, "") if linked else ""
+        object_name = f"{subject}附注{period}合计" if subject and period else f"{_text(rule.get('工作表'))}合计"
+        logic = (f"合计应等于各明细项目{period}金额之和" if item.category == "纵向加计" else
+                 "期末金额应与期初、增加及减少等变动项目按规则勾稽")
+        left_meaning, right_meaning = "明细项目计算金额", "附注列示合计金额"
+    else:
+        object_name = _text(rule.get("检查事项")) or item.rule_id
+        logic = "同一项目及期间的报表与附注金额应一致"
+        left_code = _text(rule.get("左侧表达式"))
+        left_row = locations.get(left_code)
+        left_meaning = (_text(left_row.get("数据名称")) if left_row else "左侧表达式计算金额")
+        right_meaning = (_text(target_row.get("数据名称")) if target_row else "右侧表达式计算金额")
+    edit_location = (_text(rule.get("目标位置")) or _position(target_row) or
+                     (f"{_text(rule.get('工作表'))}!{_text(rule.get('目标单元格'))}"
+                      if is_cast and _text(rule.get("目标单元格")) else ""))
+    if not edit_location and item.sources:
+        chosen = next((source for source in reversed(item.sources) if source.kind == "GET"), item.sources[-1])
+        edit_location = f"{chosen.sheet}!{chosen.address}"
+    actual_sources = "; ".join(source.label() for source in item.sources)
+    configured_source = _text(rule.get("来源位置"))
+    source_location = (f"{configured_source}（实际取数：{actual_sources}）"
+                       if configured_source and actual_sources else configured_source or actual_sources)
+    if item.status == PASS:
+        suggestion = "核对通过，无需修改"
+    elif item.status == FAIL:
+        suggestion = f"复核明细与列示口径，并检查 {edit_location or '目标单元格'} 的金额或公式"
+    elif item.status == UNFILLED:
+        suggestion = f"确认项目是否适用；核实后填写 {edit_location or '目标单元格'}"
+    elif item.status == SKIP:
+        suggestion = (f"补充 {edit_location or '附注目标单元格'} 的金额后重新检查"
+                      if "附注数据缺失" in item.reason else
+                      f"核实 {edit_location or '规则定位'} 及取数原因后重新检查")
+    else:
+        suggestion = "确认规则适用性和启用状态"
+    return replace(item,
+                   object_name=_text(rule.get("核对对象")) or object_name,
+                   logic=_text(rule.get("规则说明")) or logic,
+                   left_meaning=_text(rule.get("左侧含义")) or left_meaning,
+                   right_meaning=_text(rule.get("右侧含义")) or right_meaning,
+                   edit_location=edit_location,
+                   source_location=source_location,
+                   suggestion=_text(rule.get("修改建议")) or suggestion,
+                   current_amount=item.right,
+                   expected_amount=item.left)
+
+
 def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report_scope):
     results = []
     facts = {}
     failures = {}
+    missing = {}
     units = {}
     for kind in sources:
         try:
@@ -414,6 +516,9 @@ def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report
                 raise Unavailable("金额单位未确认")
             sheet, address = _locate(sources[kind], row)
             facts[code] = sources[kind].cell(sheet, address, units[kind])
+        except MissingValue as error:
+            missing[code] = error.source
+            failures[code] = str(error)
         except Unavailable as error:
             failures[code] = str(error)
     for sheet_name, no, rule in rules:
@@ -435,9 +540,6 @@ def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report
         if condition in {"否", "不适用"}:
             results.append(Result(rule_id, category, NA, reason=f"适用条件: {condition}"))
             continue
-        if condition and condition not in {"是", "适用"}:
-            results.append(Result(rule_id, category, SKIP, reason="适用条件须人工确认；当前仅支持 是/否/适用/不适用"))
-            continue
         expression = _text(rule.get("计算表达式") if sheet_name == SHEETS[2] else rule.get("左侧表达式"))
         target = _text(rule.get("目标数据编码") or rule.get("目标单元格")) if sheet_name == SHEETS[2] else _text(rule.get("右侧表达式"))
         if not expression or not target:
@@ -448,8 +550,14 @@ def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report
         if sheet_name == SHEETS[2] and target in locations:
             default_kind = _text(locations[target].get("文件类型")).upper()
             default_sheet = _text(locations[target].get("工作表"))
+        blank_zero = (_text(rule.get("空白明细处理") or rule.get("空白按零") or
+                            rule.get("空白单元格处理")) in {"按零", "是", "0"} or
+                      sheet_name == SHEETS[2] and target in facts and "目标有值时空白明细按零" in condition)
+        left = right = None
+        left_sources = right_sources = ()
         try:
-            left, left_sources = _expression(expression, facts, sources, default_kind, default_sheet, units)
+            left, left_sources = _expression(expression, facts, sources, default_kind, default_sheet,
+                                             units, blank_zero=blank_zero)
             if sheet_name == SHEETS[2] and re.fullmatch(r"\$?[A-Z]{1,3}\$?\d+", target, re.I):
                 if units[default_kind] is None:
                     raise Unavailable("金额单位未确认")
@@ -472,17 +580,62 @@ def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report
         except (Unavailable, ValueError, KeyError, ZeroDivisionError) as error:
             reasons = "; ".join(f"{code}: {reason}" for code, reason in failures.items()
                            if code in expression or code in target)
-            results.append(Result(rule_id, category, SKIP, f"{expression} = {target}",
-                                  reason=(str(error) + ("; " + reasons if reasons else ""))))
+            referenced = [code for code in missing if re.search(rf"(?<!\w){re.escape(code)}(?!\w)",
+                                                            expression + " " + target)]
+            has_get_blank = any(_text(locations[code].get("文件类型")).upper() == "GET"
+                                for code in referenced)
+            report_nonzero = any(value != 0 for code, (value, _) in facts.items()
+                                 if _text(locations[code].get("文件类型")).upper() == "REPORT"
+                                 and re.search(rf"(?<!\w){re.escape(code)}(?!\w)", expression + " " + target))
+            missing_input = isinstance(error, MissingValue) or (referenced and "缺少数据编码" in str(error))
+            listed_blank_with_detail = (sheet_name == SHEETS[2] and target in missing and
+                                        left is not None and left != 0)
+            status = (SKIP if (has_get_blank and report_nonzero or listed_blank_with_detail)
+                      else UNFILLED) if missing_input else SKIP
+            detail = ("报表金额非零，附注数据缺失" if has_get_blank and report_nonzero else
+                      "列示合计缺失，明细已有金额" if listed_blank_with_detail else str(error))
+            origins = tuple(dict.fromkeys((*left_sources, *right_sources,
+                                           *(missing[code] for code in referenced),
+                                           *((facts[code][1]) for code in facts if code in expression or code in target))))
+            if isinstance(error, MissingValue):
+                origins = tuple(dict.fromkeys((*origins, error.source)))
+            results.append(Result(rule_id, category, status, f"{expression} = {target}",
+                                  left, right, None, detail + ("; " + reasons if reasons else ""), origins))
     coverage = []
+    active_by_sheet = {}
+    for sheet_name, _, rule in rules:
+        if not _enabled(rule.get("启用")):
+            continue
+        if sheet_name == SHEETS[2]:
+            name = _text(rule.get("工作表"))
+            active_by_sheet[name] = active_by_sheet.get(name, 0) + 1
+        else:
+            expr = _text(rule.get("左侧表达式")) + " " + _text(rule.get("右侧表达式"))
+            for code, row in locations.items():
+                if (_text(row.get("文件类型")).upper() == "GET" and
+                        re.search(rf"(?<!\w){re.escape(code)}(?!\w)", expr)):
+                    name = _text(row.get("工作表"))
+                    active_by_sheet[name] = active_by_sheet.get(name, 0) + 1
     for kind, source in sources.items():
         if kind != "GET":
             continue
-        configured = {_text(row.get("工作表")) for row in locations.values() if _text(row.get("文件类型")).upper() == kind}
+        configured = {}
+        for row in locations.values():
+            if _text(row.get("文件类型")).upper() == kind:
+                name = _text(row.get("工作表"))
+                configured[name] = configured.get(name, 0) + 1
         for sheet in source.formulas.sheetnames:
             if sheet.startswith("_") or source.formulas[sheet].sheet_state != "visible":
                 continue
-            coverage.append((sheet, "已配置" if sheet in configured else "未配置", "" if sheet in configured else "未设置数据定位"))
+            hints = [name for name, word in (("账龄分组", "账龄"), ("减值分类", "减值"),
+                                            ("坏账分类", "坏账"), ("比例列", "比例"),
+                                            ("净额列示", "净额")) if word in sheet]
+            detail = f"定位 {configured.get(sheet, 0)} 项；启用规则涉及 {active_by_sheet.get(sheet, 0)} 项"
+            if hints:
+                detail += "；需专项复核: " + "、".join(hints)
+            if sheet not in configured:
+                detail = "未设置数据定位；" + detail
+            coverage.append((sheet, "已配置" if sheet in configured else "未配置", detail))
     for code, reason in failures.items():
         coverage.append((code, _issue_status(reason), reason))
     active_auto = [row for _, row in auto if _enabled(row.get("启用"))
@@ -496,7 +649,13 @@ def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report
                 detected = _auto_cast(sources["GET"], sheet, units["GET"], tolerance)
                 results.extend(detected or [Result(f"AUTO:{sheet}", "自动识别候选", SKIP,
                                                    reason="未识别到可安全加计的明细表；须配置规则")])
-    return results, coverage
+    rule_index = {_text(rule.get("规则编号")): (sheet_name, rule)
+                  for sheet_name, _, rule in rules}
+    related_items = {_text(rule.get("右侧表达式")): _text(rule.get("检查事项"))
+                     for sheet_name, _, rule in rules if sheet_name == SHEETS[3]}
+    described = [_describe_result(item, *rule_index[item.rule_id], locations, related_items)
+                 if item.rule_id in rule_index else item for item in results]
+    return described, coverage
 
 
 def check(get_path: Path, report_path: Path, rules_path: Path, out: Path,
@@ -546,18 +705,23 @@ def _export(path, results, coverage, inputs, tolerance):
     summary = book.active
     summary.title = "Summary"
     summary.append(("状态", "数量"))
-    for status in (PASS, FAIL, SKIP, NA):
+    for status in (PASS, FAIL, SKIP, UNFILLED, NA):
         summary.append((status, sum(item.status == status for item in results)))
     summary.append(("金额容差（元）", str(tolerance)))
     sheet = book.create_sheet("Results")
-    sheet.append(("规则编号", "类型", "状态", "计算过程", "左侧金额（元）", "右侧金额（元）", "差异（元）", "原因", "来源", "跳转"))
+    sheet.append(("规则编号", "类型", "状态", "计算过程", "左侧金额（元）", "右侧金额（元）", "差异（元）", "原因", "来源", "跳转",
+                  "核对对象", "逻辑说明", "左侧含义", "右侧含义", "修改位置", "来源位置", "修改建议", "当前金额（元）", "应有金额（元）"))
     for item in results:
         source_text = "; ".join(source.label() for source in item.sources)
         sheet.append((item.rule_id, item.category, item.status, item.expression,
                       str(item.left) if item.left is not None else None,
                       str(item.right) if item.right is not None else None,
                       str(item.difference) if item.difference is not None else None,
-                      item.reason, source_text, "打开源单元格" if item.sources else None))
+                      item.reason, source_text, "打开源单元格" if item.sources else None,
+                      item.object_name, item.logic, item.left_meaning, item.right_meaning,
+                      item.edit_location, item.source_location, item.suggestion,
+                      str(item.current_amount) if item.current_amount is not None else None,
+                      str(item.expected_amount) if item.expected_amount is not None else None))
         if item.sources:
             target_source = item.sources[-1]
             sheet.cell(sheet.max_row, 10).hyperlink = f"file:///{target_source.path.as_posix()}#'{target_source.sheet}'!{target_source.address}"

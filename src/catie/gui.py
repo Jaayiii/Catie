@@ -11,10 +11,10 @@ from .light import check, load_rules
 def main():
     try:
         from PySide6.QtCore import QThread, Signal
-        from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QFormLayout,
+        from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
                                        QHBoxLayout, QLabel, QLineEdit, QMainWindow,
                                        QMessageBox, QPushButton, QTableWidget,
-                                       QTableWidgetItem, QVBoxLayout, QWidget)
+                                       QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget)
     except ImportError as error:
         raise RuntimeError("图形界面需要 PySide6；请安装 audit-catie[gui]") from error
 
@@ -36,7 +36,7 @@ def main():
         def __init__(self):
             super().__init__()
             self.setWindowTitle("CATIE Excel 勾稽检查")
-            self.resize(1100, 650)
+            self.resize(1280, 760)
             self.worker = None
             self.results = []
             self.output = None
@@ -59,6 +59,9 @@ def main():
             form.addRow("报表口径", self.report_scope)
             self.tolerance = QLineEdit("0.01")
             form.addRow("金额容差（元）", self.tolerance)
+            self.use_cache = QCheckBox("使用现有公式缓存（参考核对口径）")
+            self.use_cache.setChecked(True)
+            form.addRow("公式取值", self.use_cache)
             buttons = QHBoxLayout()
             layout.addLayout(buttons)
             self.start = QPushButton("开始检查")
@@ -73,10 +76,24 @@ def main():
             buttons.addWidget(self.export)
             self.status = QLabel("双击结果行可在 Excel 中定位来源单元格")
             layout.addWidget(self.status)
-            self.table = QTableWidget(0, 8)
-            self.table.setHorizontalHeaderLabels(["规则", "类型", "状态", "计算过程", "左侧", "右侧", "差异", "原因/来源"])
+            self.table = QTableWidget(0, 11)
+            self.table.setHorizontalHeaderLabels(["规则", "类型", "状态", "核对对象", "逻辑说明", "计算过程",
+                                                  "左侧", "右侧", "差异", "修改位置", "原因/来源"])
+            self.table.setColumnWidth(3, 180)
+            self.table.setColumnWidth(4, 260)
+            self.table.setColumnWidth(5, 270)
+            self.table.setColumnWidth(9, 180)
+            self.table.setColumnWidth(10, 260)
+            self.table.currentCellChanged.connect(lambda row, _col, _previous_row, _previous_col:
+                                                  self._show_detail(row))
             self.table.cellDoubleClicked.connect(self._jump)
             layout.addWidget(self.table)
+            layout.addWidget(QLabel("规则详情"))
+            self.detail = QTextEdit()
+            self.detail.setReadOnly(True)
+            self.detail.setMinimumHeight(190)
+            self.detail.setPlaceholderText("选择一条检查结果查看完整说明、取数位置和修改建议")
+            layout.addWidget(self.detail)
 
         def _path(self, form, title, directory):
             box = QWidget()
@@ -106,7 +123,7 @@ def main():
             options = dict(get_path=Path(self.get_path.text()), report_path=Path(self.report_path.text()),
                            rules_path=Path(self.rules_path.text()), out=Path(self.out_path.text()),
                            scope=self.scope.currentText(), report_scope=self.report_scope.currentText(),
-                           tolerance=tolerance)
+                           tolerance=tolerance, recalculate=not self.use_cache.isChecked())
             self.start.setEnabled(False)
             self.export.setEnabled(False)
             self.status.setText("正在检查……")
@@ -198,13 +215,32 @@ def main():
             self.export.setEnabled(True)
             self.table.setRowCount(len(results))
             for row, item in enumerate(results):
-                values = (item.rule_id, item.category, item.status, item.expression,
-                          item.left, item.right, item.difference,
+                values = (item.rule_id, item.category, item.status, item.object_name,
+                          item.logic, item.expression, item.left, item.right, item.difference,
+                          item.edit_location,
                           item.reason + (" | " if item.reason and item.sources else "") +
                           "; ".join(source.label() for source in item.sources))
                 for col, value in enumerate(values):
                     self.table.setItem(row, col, QTableWidgetItem("" if value is None else str(value)))
+            if results:
+                self.table.setCurrentCell(0, 0)
             self.status.setText(f"完成：{len(results)} 项检查；结果已导出至 {path}")
+
+        def _show_detail(self, row):
+            if row < 0 or row >= len(self.results):
+                self.detail.clear()
+                return
+            item = self.results[row]
+            fields = (("规则编号", item.rule_id), ("检查类型", item.category),
+                      ("核对对象", item.object_name), ("规则说明", item.logic),
+                      ("左侧含义", item.left_meaning), ("右侧含义", item.right_meaning),
+                      ("计算过程", item.expression), ("修改位置", item.edit_location),
+                      ("来源位置", item.source_location), ("修改建议", item.suggestion),
+                      ("当前金额", item.current_amount), ("应有金额", item.expected_amount),
+                      ("差异金额", item.difference), ("检查状态", item.status),
+                      ("原因", item.reason))
+            self.detail.setPlainText("\n".join(f"{name}：{'' if value is None else value}"
+                                               for name, value in fields))
 
         def _open_result(self):
             if self.output:

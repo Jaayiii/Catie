@@ -3,6 +3,7 @@
   <component name="ProjectModuleManager">
     <modules>
       <module fileurl="file://$PROJECT_DIR$/.idea/Catie.iml" filepath="$PROJECT_DIR$/.idea/Catie.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/audit-catie.iml" filepath="$PROJECT_DIR$/.idea/audit-catie.iml" />
     </modules>
   </component>
 </project>
