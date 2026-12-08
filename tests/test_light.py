@@ -1,0 +1,236 @@
+from decimal import Decimal
+from hashlib import sha256
+import shutil
+from zipfile import ZipFile
+
+from openpyxl import Workbook, load_workbook
+
+from catie.bindings import confirm_location, suggest_locations
+from catie.light import FAIL, NA, PASS, SKIP, _number, check
+
+
+def make_books(root, *, wrong=False, blank=False, duplicate=False, formula=False, unit="元"):
+    get = Workbook()
+    note = get.active
+    note.title = "附注一"
+    for row in (("项目", "期末"), ("甲", "1,000"), ("乙", "(200)"),
+                ("其中：乙明细", "50"), ("合计", None if blank else ("=SUM(B2:B3)" if formula else (801 if wrong else 800)))):
+        note.append(row)
+    get.create_sheet("未配置附注")
+    get_path = root / "get.xlsx"
+    get.save(get_path)
+    report = Workbook()
+    ws = report.active
+    ws.title = "资产负债表"
+    ws.append(("项目", "期末"))
+    ws.append(("货币资金", Decimal("0.08") if unit == "万元" else 800))
+    report_path = root / "report.xlsx"
+    report.save(report_path)
+    rules = Workbook()
+    params = rules.active
+    params.title = "01_基础参数"
+    params.append(("参数", "参数值", "说明"))
+    for key, value in (("GET表金额单位", "元"), ("财务报表金额单位", unit),
+                       ("金额检查容差", "0.01"), ("是否重新计算Excel", "否")):
+        params.append((key, value, ""))
+    loc = rules.create_sheet("02_数据定位")
+    loc.append(("数据编码", "文件类型", "工作表", "单元格", "数据名称", "表格标题", "行关键词", "列关键词", "定位状态", "口径备注", "搜索范围"))
+    loc.append(("N_TOTAL", "GET", "附注一", "", "附注合计", "", "合计", "期末", "已确认", "", "A1:B5"))
+    loc.append(("R_CASH", "REPORT", "资产负债表", "B2", "货币资金", "", "", "", "已确认", "", ""))
+    if duplicate:
+        loc.append(("N_DUP", "GET", "附注一", "", "重复", "", "甲", "期末", "已确认", "", "A1:B5"))
+        note[3][0].value = "甲"
+        get.save(get_path)
+    casting = rules.create_sheet("03_纵横向检查")
+    casting.append(("规则编号", "工作表", "检查类型", "目标单元格", "计算表达式", "目标数据编码", "启用", "适用条件", "依据URL"))
+    casting.append(("CAST", "附注一", "纵向", "", "SUM(B2:B3)", "N_TOTAL", "是", "", ""))
+    casting.append(("DISABLED", "附注一", "横向", "", "N_TOTAL", "N_TOTAL", "否", "", ""))
+    tie = rules.create_sheet("04_勾稽检查")
+    tie.append(("规则编号", "检查事项", "左侧表达式", "右侧表达式", "容差", "启用", "适用条件", "依据URL"))
+    tie.append(("TIE", "报表与附注", "R_CASH", "N_TOTAL", "0.01", "是", "", ""))
+    auto = rules.create_sheet("05_自动识别")
+    auto.append(("识别类型", "关键词", "处理方法", "启用"))
+    auto.append(("未配置附注", "附注", "登记覆盖", "是"))
+    rules_path = root / "rules.xlsx"
+    rules.save(rules_path)
+    return get_path, report_path, rules_path
+
+
+def run(root, **kwargs):
+    inputs = make_books(root, **kwargs)
+    before = [sha256(path.read_bytes()).hexdigest() for path in inputs]
+    output, results = check(*inputs, root / "out", recalculate=False)
+    assert [sha256(path.read_bytes()).hexdigest() for path in inputs] == before
+    return output, {result.rule_id: result for result in results}
+
+
+def test_normal_units_export_and_coverage(tmp_path):
+    output, result = run(tmp_path, unit="万元")
+    assert result["CAST"].status == PASS
+    assert result["TIE"].status == PASS
+    assert result["DISABLED"].status == NA
+    assert result["AUTO:未配置附注"].status == SKIP
+    book = load_workbook(output)
+    assert book["Results"]["J2"].hyperlink is not None
+    assert str((tmp_path / "get.xlsx").resolve().as_posix()) in book["Results"]["J2"].hyperlink.target
+    assert ("未配置附注", "未配置", "未设置数据定位") in list(book["Coverage"].values)
+    book.close()
+
+
+def test_wrong_total_and_blank(tmp_path):
+    _, result = run(tmp_path, wrong=True)
+    assert result["CAST"].status == FAIL
+    assert result["CAST"].difference == Decimal("-1")
+    _, result = run(tmp_path, blank=True)
+    assert result["CAST"].status == SKIP
+    assert result["TIE"].status == SKIP
+
+
+def test_formula_cache_and_duplicate_locator(tmp_path):
+    _, result = run(tmp_path, formula=True)
+    assert result["CAST"].status == SKIP
+    assert "公式" in result["CAST"].reason
+    get, report, rules = make_books(tmp_path, duplicate=True)
+    book = load_workbook(rules)
+    book["02_数据定位"]["G2"] = "甲"
+    book.save(rules)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    assert next(item for item in results if item.rule_id == "CAST").status == SKIP
+    assert next(item for item in results if item.rule_id == "TIE").status == SKIP
+
+
+def test_expression_rejects_code_and_nested_subtotal(tmp_path):
+    get, report, rules = make_books(tmp_path)
+    book = load_workbook(get)
+    book["附注一"]["A4"] = "小计"
+    book["附注一"]["B4"] = 800
+    book.save(get)
+    book = load_workbook(rules)
+    sheet = book["03_纵横向检查"]
+    sheet["E2"] = "SUM(B2:B4)"
+    book.save(rules)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    assert next(item for item in results if item.rule_id == "CAST").status == SKIP
+
+
+def test_formula_error_cache_is_not_treated_as_amount(tmp_path, monkeypatch):
+    get, report, rules = make_books(tmp_path, formula=True)
+    with ZipFile(get) as source:
+        content = {name: source.read(name) for name in source.namelist()}
+    xml = content["xl/worksheets/sheet1.xml"]
+    xml = xml.replace(b'<c r="B5"><f>SUM(B2:B3)</f><v></v></c>',
+                      b'<c r="B5" t="e"><f>SUM(B2:B3)</f><v>#DIV/0!</v></c>')
+    assert b"#DIV/0!" in xml
+    content["xl/worksheets/sheet1.xml"] = xml
+    with ZipFile(get, "w") as target:
+        for name, data in content.items():
+            target.writestr(name, data)
+
+    def fake_recalculate(path, temp):
+        shutil.copy2(path, temp)
+        return True, ""
+
+    monkeypatch.setattr("catie.light._recalculate_copy", fake_recalculate)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=True)
+    assert next(item for item in results if item.rule_id == "CAST").status == SKIP
+    book = load_workbook(rules)
+    book["03_纵横向检查"]["E2"] = "__import__('os')"
+    book.save(rules)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    assert next(item for item in results if item.rule_id == "CAST").status == SKIP
+
+
+def test_horizontal_and_percentage(tmp_path):
+    get, report, rules = make_books(tmp_path)
+    book = load_workbook(get)
+    ws = book["附注一"]
+    ws["C2"], ws["D2"], ws["E2"] = 100, 200, 300
+    book.save(get)
+    book = load_workbook(rules)
+    sheet = book["03_纵横向检查"]
+    sheet.append(("CROSS", "附注一", "横向", "E2", "SUM(C2:D2)", "", "是", "", ""))
+    book.save(rules)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    assert next(item for item in results if item.rule_id == "CROSS").status == PASS
+    assert _number("12.5%") == Decimal("0.125")
+    assert _number("(12.5%)") == Decimal("-0.125")
+
+
+def test_note_and_statement_internal_ties(tmp_path):
+    get, report, rules = make_books(tmp_path)
+    book = load_workbook(get)
+    book.create_sheet("附注二")["B2"] = 800
+    book.save(get)
+    book = load_workbook(report)
+    ws = book["资产负债表"]
+    ws["B3"], ws["B4"] = 300, 500
+    book.save(report)
+    book = load_workbook(rules)
+    loc = book["02_数据定位"]
+    loc.append(("N_TWO", "GET", "附注二", "B2", "附注二金额", "", "", "", "已确认", "", ""))
+    loc.append(("R_A", "REPORT", "资产负债表", "B3", "分项甲", "", "", "", "已确认", "", ""))
+    loc.append(("R_B", "REPORT", "资产负债表", "B4", "分项乙", "", "", "", "已确认", "", ""))
+    tie = book["04_勾稽检查"]
+    tie.append(("NOTE_TIE", "附注间", "N_TOTAL", "N_TWO", "0.01", "是", "", ""))
+    tie.append(("REPORT_TIE", "报表内部", "R_A+R_B", "R_CASH", "0.01", "是", "", ""))
+    book.save(rules)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    lookup = {item.rule_id: item for item in results}
+    assert lookup["NOTE_TIE"].status == PASS
+    assert lookup["REPORT_TIE"].status == PASS
+
+
+def test_auto_cast_skips_included_detail(tmp_path):
+    get, report, rules = make_books(tmp_path)
+    book = load_workbook(get)
+    ws = book["未配置附注"]
+    for row in (("项目", "期末"), ("甲", 100), ("其中：甲明细", 30), ("乙", 200), ("合计", 300)):
+        ws.append(row)
+    book.save(get)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    auto = next(item for item in results if item.rule_id == "AUTO:未配置附注!B5")
+    assert auto.status == PASS
+    assert auto.left == Decimal("300")
+
+
+def test_candidate_confirmation_and_scope_isolation(tmp_path):
+    get, report, rules = make_books(tmp_path)
+    source_hashes = (sha256(get.read_bytes()).hexdigest(), sha256(report.read_bytes()).hexdigest())
+    book = load_workbook(rules)
+    book["01_基础参数"].append(("报表范围", "待确认", ""))
+    book["02_数据定位"]["I2"] = "待绑定"
+    book["02_数据定位"]["I3"] = "待绑定"
+    book.save(rules)
+    suggestions = suggest_locations(rules, "N_TOTAL", get_path=get)
+    assert [(item.sheet, item.address) for item in suggestions.candidates] == [("附注一", "B5")]
+    backup = confirm_location(rules, "N_TOTAL", report_scope="合并", sheet="附注一",
+                              address="B5", get_path=get)
+    assert backup.is_file()
+    confirm_location(rules, "R_CASH", report_scope="合并", sheet="资产负债表",
+                     address="B2", report_path=report)
+    assert (sha256(get.read_bytes()).hexdigest(), sha256(report.read_bytes()).hexdigest()) == source_hashes
+    book = load_workbook(rules)
+    loc = book["02_数据定位"]
+    assert loc["D2"].value == "B5" and loc["I2"].value == "已确认"
+    assert book["03_纵横向检查"]["G2"].value == "是"
+    book.close()
+    _, results = check(get, report, rules, tmp_path / "out", report_scope="合并", recalculate=False)
+    assert {item.rule_id: item.status for item in results}["TIE"] == PASS
+    _, results = check(get, report, rules, tmp_path / "out", report_scope="母公司", recalculate=False)
+    assert {item.rule_id: item.status for item in results}["TIE"] == SKIP
+
+
+def test_ambiguous_candidates_and_safety_rules_do_not_auto_check(tmp_path):
+    get, report, rules = make_books(tmp_path)
+    book = load_workbook(get)
+    book["附注一"]["A3"] = "甲"
+    book.save(get)
+    book = load_workbook(rules)
+    book["02_数据定位"]["G2"] = "甲"
+    auto = book["05_自动识别"]
+    auto["A2"], auto["B2"] = "未绑定规则", "附注"
+    book.save(rules)
+    suggestions = suggest_locations(rules, "N_TOTAL", get_path=get)
+    assert len(suggestions.candidates) == 2
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    assert not any(item.rule_id.startswith("AUTO:") for item in results)

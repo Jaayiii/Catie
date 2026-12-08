@@ -1,257 +1,249 @@
-"""PySide6 front end for Studio runs and scoped version review."""
+"""Small PySide6 front end for completed Excel workbooks."""
 
+from decimal import Decimal
 from pathlib import Path
 import sys
 
-from .repository import archive_run, compare_runs, list_runs
-from .studio import run_studio
-from .workflows import run_checker, run_linker
+from .bindings import confirm_location, suggest_locations
+from .light import check, load_rules
 
 
-def main() -> int:
+def main():
     try:
         from PySide6.QtCore import QThread, Signal
-        from PySide6.QtWidgets import (QApplication, QCheckBox, QFileDialog, QFormLayout,
+        from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QFormLayout,
                                        QHBoxLayout, QLabel, QLineEdit, QMainWindow,
                                        QMessageBox, QPushButton, QTableWidget,
-                                       QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
+                                       QTableWidgetItem, QVBoxLayout, QWidget)
     except ImportError as error:
         raise RuntimeError("图形界面需要 PySide6；请安装 audit-catie[gui]") from error
 
     class Worker(QThread):
-        finished_run = Signal(str, str, int)
+        done = Signal(object, object, str)
 
-        def __init__(self, mode, request):
+        def __init__(self, options):
             super().__init__()
-            self.mode = mode
-            self.request = request
+            self.options = options
 
         def run(self):
             try:
-                if self.mode == "checker":
-                    path, code = run_checker(**self.request)
-                elif self.mode == "linker":
-                    path, code = run_linker(**self.request), 0
-                else:
-                    path, code = run_studio(**self.request), 0
-                self.finished_run.emit(str(path), "", code)
+                path, results = check(**self.options)
+                self.done.emit(path, results, "")
             except Exception as error:
-                self.finished_run.emit("", str(error), 2)
+                self.done.emit(None, None, str(error))
 
     class Window(QMainWindow):
         def __init__(self):
             super().__init__()
-            self.setWindowTitle("CATIE 审计底稿草稿")
-            self.resize(900, 600)
+            self.setWindowTitle("CATIE Excel 勾稽检查")
+            self.resize(1100, 650)
             self.worker = None
-            tabs = QTabWidget()
-            self.setCentralWidget(tabs)
-            tabs.addTab(self._checker_tab(), "CATIE Checker")
-            tabs.addTab(self._linker_tab(), "CATIE Linker")
-            tabs.addTab(self._run_tab(), "生成底稿")
-            tabs.addTab(self._history_tab(), "版本复核")
-
-        def _checker_tab(self):
-            tab = QWidget()
-            layout = QVBoxLayout(tab)
+            self.results = []
+            self.output = None
+            self.excel = None
+            self.books = {}
+            panel = QWidget()
+            self.setCentralWidget(panel)
+            layout = QVBoxLayout(panel)
             form = QFormLayout()
             layout.addLayout(form)
-            self.check_word = self._field(form, "已完成 Word 报告")
-            self.check_report = self._field(form, "财务报表 Excel", optional=True)
-            self.check_notes = self._field(form, "附注 Excel", optional=True)
-            self.check_get = self._field(form, "GET 工作簿", optional=True)
-            self.check_config = self._field(form, "检查配置")
-            self.check_out = self._field(form, "输出目录", directory=True)
-            self.check_button = QPushButton("运行独立检查")
-            self.check_button.clicked.connect(self._start_checker)
-            layout.addWidget(self.check_button)
-            self.check_status = QLabel("可只提供 Word；Excel 来源为可选核对项")
-            layout.addWidget(self.check_status)
-            layout.addStretch()
-            return tab
+            self.get_path = self._path(form, "已完成附注 GET 表", False)
+            self.report_path = self._path(form, "已完成财务报表", False)
+            self.rules_path = self._path(form, "CATIE 检查规则", False)
+            self.out_path = self._path(form, "结果目录", True)
+            self.scope = QComboBox()
+            self.scope.addItems(["全部", "附注检查", "纵向加计", "横向加计", "勾稽"])
+            form.addRow("检查范围", self.scope)
+            self.report_scope = QComboBox()
+            self.report_scope.addItems(["请选择", "合并", "母公司"])
+            form.addRow("报表口径", self.report_scope)
+            self.tolerance = QLineEdit("0.01")
+            form.addRow("金额容差（元）", self.tolerance)
+            buttons = QHBoxLayout()
+            layout.addLayout(buttons)
+            self.start = QPushButton("开始检查")
+            self.start.clicked.connect(self._start)
+            buttons.addWidget(self.start)
+            self.bind = QPushButton("识别并确认待绑定位置")
+            self.bind.clicked.connect(self._binding_dialog)
+            buttons.addWidget(self.bind)
+            self.export = QPushButton("打开结果文件")
+            self.export.clicked.connect(self._open_result)
+            self.export.setEnabled(False)
+            buttons.addWidget(self.export)
+            self.status = QLabel("双击结果行可在 Excel 中定位来源单元格")
+            layout.addWidget(self.status)
+            self.table = QTableWidget(0, 8)
+            self.table.setHorizontalHeaderLabels(["规则", "类型", "状态", "计算过程", "左侧", "右侧", "差异", "原因/来源"])
+            self.table.cellDoubleClicked.connect(self._jump)
+            layout.addWidget(self.table)
 
-        def _linker_tab(self):
-            tab = QWidget()
-            layout = QVBoxLayout(tab)
-            form = QFormLayout()
-            layout.addLayout(form)
-            self.link_excel = self._field(form, "现有审计底稿 Excel")
-            self.link_word = self._field(form, "Word 报告模板")
-            self.link_config = self._field(form, "映射配置")
-            self.link_statement = self._field(form, "四表 Excel 模板", optional=True)
-            self.link_out = self._field(form, "输出目录", directory=True)
-            self.link_button = QPushButton("生成 Word 草稿")
-            self.link_button.clicked.connect(self._start_linker)
-            layout.addWidget(self.link_button)
-            self.link_status = QLabel("需要本机 Word、Excel 和 pywin32")
-            layout.addWidget(self.link_status)
-            layout.addStretch()
-            return tab
-
-        def _field(self, form, label, *, directory=False, optional=False):
+        def _path(self, form, title, directory):
             box = QWidget()
-            layout = QHBoxLayout(box)
-            layout.setContentsMargins(0, 0, 0, 0)
+            row = QHBoxLayout(box)
+            row.setContentsMargins(0, 0, 0, 0)
             edit = QLineEdit()
-            button = QPushButton("浏览")
-            button.clicked.connect(lambda: self._browse(edit, directory))
-            layout.addWidget(edit)
-            layout.addWidget(button)
-            form.addRow(label + ("（可选）" if optional else ""), box)
+            row.addWidget(edit)
+            browse = QPushButton("选择")
+            browse.clicked.connect(lambda: edit.setText(
+                QFileDialog.getExistingDirectory(self, title) if directory else
+                QFileDialog.getOpenFileName(self, title, "", "Excel (*.xlsx)")[0]))
+            row.addWidget(browse)
+            form.addRow(title, box)
             return edit
 
-        def _browse(self, edit, directory):
-            selected = QFileDialog.getExistingDirectory(self, "选择目录") if directory else QFileDialog.getOpenFileName(self, "选择文件", "", "Excel/SQLite (*.xlsx *.sqlite3);;所有文件 (*)")[0]
-            if selected:
-                edit.setText(selected)
-
-        def _run_tab(self):
-            tab = QWidget()
-            layout = QVBoxLayout(tab)
-            form = QFormLayout()
-            layout.addLayout(form)
-            self.tb = self._field(form, "TB 工作簿")
-            self.adjustments = self._field(form, "调整工作簿")
-            self.config = self._field(form, "配置工作簿")
-            self.auxiliary = self._field(form, "辅助台账", optional=True)
-            self.template = self._field(form, "四表模板", optional=True)
-            self.out = self._field(form, "输出目录", directory=True)
-            self.database = self._field(form, "SQLite 数据库", optional=True)
-            self.p12 = QCheckBox("生成 P1-2 四表与附注")
-            layout.addWidget(self.p12)
-            self.run_button = QPushButton("生成草稿")
-            self.run_button.clicked.connect(self._start)
-            layout.addWidget(self.run_button)
-            self.run_status = QLabel("输出均为待人工复核草稿")
-            layout.addWidget(self.run_status)
-            layout.addStretch()
-            return tab
-
         def _start(self):
-            required = (self.tb, self.adjustments, self.config, self.out)
-            if any(not field.text().strip() for field in required):
-                QMessageBox.warning(self, "缺少输入", "请填写 TB、调整、配置和输出目录。")
+            if self.report_scope.currentText() == "请选择":
+                QMessageBox.warning(self, "CATIE", "请先选择合并或母公司报表口径")
                 return
-            request = dict(tb_path=Path(self.tb.text()), adjustments_path=Path(self.adjustments.text()),
-                           config_path=Path(self.config.text()), out=Path(self.out.text()),
-                           p12=self.p12.isChecked(), auxiliary_path=Path(self.auxiliary.text()) if self.auxiliary.text() else None,
-                           statement_template=Path(self.template.text()) if self.template.text() else None)
-            database = Path(self.database.text()) if self.database.text() else None
-            self._launch("studio", request, self.run_button, self.run_status, database)
-
-        def _start_checker(self):
-            if any(not field.text().strip() for field in (self.check_word, self.check_config, self.check_out)):
-                QMessageBox.warning(self, "缺少输入", "请填写 Word、检查配置和输出目录。")
+            try:
+                tolerance = Decimal(self.tolerance.text().strip())
+                if tolerance < 0:
+                    raise ValueError()
+            except Exception:
+                QMessageBox.warning(self, "CATIE", "金额容差须为非负数")
                 return
-            request = dict(word=Path(self.check_word.text()), config_path=Path(self.check_config.text()),
-                           out=Path(self.check_out.text()),
-                           report_excel=Path(self.check_report.text()) if self.check_report.text() else None,
-                           notes_excel=Path(self.check_notes.text()) if self.check_notes.text() else None,
-                           get_path=Path(self.check_get.text()) if self.check_get.text() else None)
-            self._launch("checker", request, self.check_button, self.check_status)
-
-        def _start_linker(self):
-            if any(not field.text().strip() for field in (self.link_excel, self.link_word, self.link_config, self.link_out)):
-                QMessageBox.warning(self, "缺少输入", "请填写 Excel 底稿、Word 模板、映射配置和输出目录。")
-                return
-            request = dict(excel=Path(self.link_excel.text()), word=Path(self.link_word.text()),
-                           config=Path(self.link_config.text()), out=Path(self.link_out.text()),
-                           statement_template=Path(self.link_statement.text()) if self.link_statement.text() else None)
-            self._launch("linker", request, self.link_button, self.link_status)
-
-        def _launch(self, mode, request, button, status, database=None):
-            if self.worker is not None and self.worker.isRunning():
-                QMessageBox.information(self, "正在处理", "请等待当前任务完成。")
-                return
-            button.setEnabled(False)
-            status.setText("正在处理…")
-            self.worker = Worker(mode, request)
-            self.worker.finished_run.connect(lambda path, error, code: self._done(path, error, code, database, button, status))
+            options = dict(get_path=Path(self.get_path.text()), report_path=Path(self.report_path.text()),
+                           rules_path=Path(self.rules_path.text()), out=Path(self.out_path.text()),
+                           scope=self.scope.currentText(), report_scope=self.report_scope.currentText(),
+                           tolerance=tolerance)
+            self.start.setEnabled(False)
+            self.export.setEnabled(False)
+            self.status.setText("正在检查……")
+            self.worker = Worker(options)
+            self.worker.done.connect(self._finished)
             self.worker.start()
 
-        def _done(self, path, error, code, database, button, status):
-            button.setEnabled(True)
-            if error:
-                status.setText("失败：" + error)
+        def _binding_dialog(self):
+            if self.report_scope.currentText() == "请选择":
+                QMessageBox.warning(self, "CATIE", "请先选择合并或母公司报表口径")
                 return
-            if database:
-                try:
-                    archive_run(database, Path(path))
-                except Exception as archive_error:
-                    status.setText(f"草稿已生成：{path}；归档失败：{archive_error}")
-                    return
-            if button is not self.run_button:
-                status.setText(("检查完成，存在异常或待复核：" if code == 1 else "草稿已生成：") + path)
-                return
-            from openpyxl import load_workbook
-            book = load_workbook(path, read_only=True, data_only=True)
             try:
-                pending = sum(1 for row in list(book["P12Coverage"].values)[1:]
-                              if row[2] not in {"READY", "N_A"}) if "P12Coverage" in book else 0
-            finally:
-                book.close()
-            status.setText(f"草稿已生成：{path}；待复核 {pending} 项")
-
-        def closeEvent(self, event):
-            if self.worker is not None and self.worker.isRunning():
-                event.ignore()
-                QMessageBox.information(self, "正在处理", "请等待当前底稿生成完成。")
-            else:
-                event.accept()
-
-        def _history_tab(self):
-            tab = QWidget()
-            layout = QVBoxLayout(tab)
+                _, locations, _, _ = load_rules(Path(self.rules_path.text()))
+            except Exception as error:
+                QMessageBox.warning(self, "规则文件错误", str(error))
+                return
+            dialog = QDialog(self)
+            dialog.setWindowTitle("待绑定位置：人工确认")
+            dialog.resize(820, 500)
+            layout = QVBoxLayout(dialog)
             form = QFormLayout()
             layout.addLayout(form)
-            self.history_db = self._field(form, "SQLite 数据库")
-            self.project = QLineEdit()
-            form.addRow("项目 ID", self.project)
-            row = QHBoxLayout()
-            refresh = QPushButton("列出运行")
-            refresh.clicked.connect(self._refresh)
-            compare = QPushButton("比较选中的两次运行")
-            compare.clicked.connect(self._compare)
-            row.addWidget(refresh)
-            row.addWidget(compare)
-            layout.addLayout(row)
-            self.runs = QTableWidget(0, 5)
-            self.runs.setHorizontalHeaderLabels(["run_id", "主体", "范围", "期间", "创建时间 UTC"])
-            layout.addWidget(self.runs)
-            self.differences = QTableWidget(0, 5)
-            self.differences.setHorizontalHeaderLabels(["类型", "项目", "原金额", "新金额", "差额"])
-            layout.addWidget(self.differences)
-            return tab
+            code = QComboBox()
+            code.addItems([item for item, row in locations.items()
+                           if str(row.get("定位状态") or "").strip() != "已确认"])
+            form.addRow("数据编码", code)
+            candidate_table = QTableWidget(0, 4)
+            candidate_table.setHorizontalHeaderLabels(["工作表", "单元格", "当前内容", "匹配依据"])
+            layout.addWidget(candidate_table)
+            location_sheet = QLineEdit()
+            location_cell = QLineEdit()
+            form.addRow("确认工作表", location_sheet)
+            form.addRow("确认单元格", location_cell)
+            message = QLabel("识别结果仅是候选；需人工确认报表口径与金额含义")
+            layout.addWidget(message)
+            buttons = QHBoxLayout()
+            layout.addLayout(buttons)
+            search = QPushButton("识别候选")
+            buttons.addWidget(search)
+            confirm = QPushButton("确认并写入规则文件")
+            buttons.addWidget(confirm)
 
-        def _refresh(self):
-            try:
-                rows = list_runs(Path(self.history_db.text()), self.project.text().strip())
-                self._fill(self.runs, rows)
-            except Exception as error:
-                QMessageBox.warning(self, "读取失败", str(error))
+            def find_candidates():
+                try:
+                    suggestions = suggest_locations(Path(self.rules_path.text()), code.currentText(),
+                                                     get_path=self.get_path.text() or None,
+                                                     report_path=self.report_path.text() or None)
+                except Exception as error:
+                    QMessageBox.warning(dialog, "识别失败", str(error))
+                    return
+                candidate_table.setRowCount(len(suggestions.candidates))
+                for index, candidate in enumerate(suggestions.candidates):
+                    for column, value in enumerate((candidate.sheet, candidate.address,
+                                                    candidate.value, candidate.match)):
+                        candidate_table.setItem(index, column, QTableWidgetItem(value))
+                suffix = "；候选超过显示上限，请缩小搜索范围" if suggestions.truncated else ""
+                message.setText(f"找到 {len(suggestions.candidates)} 个候选{suffix}；重复匹配不会自动确认")
 
-        def _compare(self):
-            selected = sorted({index.row() for index in self.runs.selectedIndexes()})
-            if len(selected) != 2:
-                QMessageBox.warning(self, "选择运行", "请选择同一项目的两行运行记录。")
+            def choose_candidate(row, _column):
+                location_sheet.setText(candidate_table.item(row, 0).text())
+                location_cell.setText(candidate_table.item(row, 1).text())
+
+            def save_binding():
+                try:
+                    backup = confirm_location(Path(self.rules_path.text()), code.currentText(),
+                                              report_scope=self.report_scope.currentText(),
+                                              sheet=location_sheet.text(), address=location_cell.text(),
+                                              get_path=self.get_path.text() or None,
+                                              report_path=self.report_path.text() or None)
+                except Exception as error:
+                    QMessageBox.warning(dialog, "确认失败", str(error))
+                    return
+                QMessageBox.information(dialog, "已保存定位", f"位置已保存到规则文件。确认前备份：{backup}\n检查规则仍保持原启用状态。")
+                dialog.accept()
+
+            search.clicked.connect(find_candidates)
+            candidate_table.cellClicked.connect(choose_candidate)
+            confirm.clicked.connect(save_binding)
+            dialog.exec()
+
+        def _finished(self, path, results, error):
+            self.start.setEnabled(True)
+            if error:
+                self.status.setText(error)
+                QMessageBox.warning(self, "CATIE 检查失败", error)
                 return
+            self.results = results
+            self.output = path
+            self.export.setEnabled(True)
+            self.table.setRowCount(len(results))
+            for row, item in enumerate(results):
+                values = (item.rule_id, item.category, item.status, item.expression,
+                          item.left, item.right, item.difference,
+                          item.reason + (" | " if item.reason and item.sources else "") +
+                          "; ".join(source.label() for source in item.sources))
+                for col, value in enumerate(values):
+                    self.table.setItem(row, col, QTableWidgetItem("" if value is None else str(value)))
+            self.status.setText(f"完成：{len(results)} 项检查；结果已导出至 {path}")
+
+        def _open_result(self):
+            if self.output:
+                import os
+                os.startfile(self.output)
+
+        def _jump(self, row, _column):
+            if row >= len(self.results) or not self.results[row].sources:
+                return
+            source = self.results[row].sources[-1]
             try:
-                before = self.runs.item(selected[0], 0).text()
-                after = self.runs.item(selected[1], 0).text()
-                rows = compare_runs(Path(self.history_db.text()), self.project.text().strip(), before, after)
-                self._fill(self.differences, [(row.kind, row.key, row.before, row.after, row.change) for row in rows])
+                import pythoncom
+                from win32com.client import DispatchEx
+                if self.excel is None:
+                    pythoncom.CoInitialize()
+                    self.excel = DispatchEx("Excel.Application")
+                    self.excel.Visible = True
+                key = str(source.path.resolve())
+                if key not in self.books:
+                    self.books[key] = self.excel.Workbooks.Open(key, UpdateLinks=0, ReadOnly=True)
+                self.books[key].Activate()
+                self.books[key].Worksheets(source.sheet).Activate()
+                self.excel.Goto(self.books[key].Worksheets(source.sheet).Range(source.address), True)
             except Exception as error:
-                QMessageBox.warning(self, "比较失败", str(error))
+                QMessageBox.information(self, "定位失败", f"{source.path}\n{source.sheet}!{source.address}\n{error}")
 
-        @staticmethod
-        def _fill(table, rows):
-            table.setRowCount(len(rows))
-            for row_no, values in enumerate(rows):
-                for col_no, value in enumerate(values):
-                    table.setItem(row_no, col_no, QTableWidgetItem("缺失" if value is None else str(value)))
-            table.resizeColumnsToContents()
+        def closeEvent(self, event):
+            if self.excel is not None:
+                try:
+                    for book in self.books.values():
+                        book.Close(SaveChanges=False)
+                    self.excel.Quit()
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+            super().closeEvent(event)
 
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)
     window = Window()
     window.show()
     return app.exec()

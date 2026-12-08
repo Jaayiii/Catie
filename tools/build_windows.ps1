@@ -13,6 +13,9 @@ Copy-Item -LiteralPath (Join-Path $root 'dist\CATIE') -Destination $package -Rec
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install.ps1') -Destination $package
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install.cmd') -Destination $package
 Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination $package
+$sample = Get-ChildItem -LiteralPath (Join-Path $root 'fixtures\light_sample') -File -Filter 'CATIE*.xlsx' | Select-Object -First 1
+if (-not $sample) { throw 'Sample rule workbook is missing.' }
+Copy-Item -LiteralPath $sample.FullName -Destination $package
 $zip = Join-Path $root 'dist\CATIE-Portable.zip'
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 Compress-Archive -Path (Join-Path $package '*') -DestinationPath $zip

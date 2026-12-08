@@ -1,1 +1,1 @@
-"""CATIE independent document checker."""
+"""CATIE read-only Excel checking tool."""
