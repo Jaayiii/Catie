@@ -6,7 +6,7 @@ from zipfile import ZipFile
 from openpyxl import Workbook, load_workbook
 
 from catie.bindings import confirm_location, suggest_locations
-from catie.light import FAIL, NA, PASS, SKIP, UNFILLED, _number, check
+from catie.light import FAIL, NA, PASS, PENDING, SKIP, UNFILLED, _number, check
 
 
 def make_books(root, *, wrong=False, blank=False, duplicate=False, formula=False, unit="元"):
@@ -68,7 +68,7 @@ def test_normal_units_export_and_coverage(tmp_path):
     output, result = run(tmp_path, unit="万元")
     assert result["CAST"].status == PASS
     assert result["TIE"].status == PASS
-    assert result["DISABLED"].status == NA
+    assert result["DISABLED"].status == PENDING
     assert result["AUTO:未配置附注"].status == SKIP
     book = load_workbook(output)
     assert book["Results"]["J2"].hyperlink is not None
@@ -76,6 +76,42 @@ def test_normal_units_export_and_coverage(tmp_path):
     assert any(row[0] == "未配置附注" and row[1] == "未配置"
                and "未设置数据定位" in row[2] for row in book["Coverage"].values)
     book.close()
+
+
+def test_cross_note_operators_and_disabled_rule(tmp_path):
+    get, report, rules = make_books(tmp_path)
+    book = load_workbook(get)
+    ws = book.create_sheet("附注二")
+    ws["B2"], ws["B3"] = 1000, 900
+    book.save(get)
+    book = load_workbook(rules)
+    loc = book["02_数据定位"]
+    loc.append(("X_LEFT", "GET", "附注一", "B2", "原表金额", "", "", "", "已确认", "", ""))
+    loc.append(("X_EQUAL", "GET", "附注二", "B2", "另表金额", "", "", "", "已确认", "", ""))
+    loc.append(("X_SMALL", "GET", "附注二", "B3", "部分披露", "", "", "", "已确认", "", ""))
+    tie = book["04_勾稽检查"]
+    tie["I1"], tie["J1"], tie["K1"], tie["L1"], tie["M1"] = "检查类型", "运算符", "比例下限", "比例上限", "条件表达式"
+    for rule_id, left, right, operator, enabled, low, high, condition in (
+        ("XN001", "X_LEFT", "X_EQUAL", "EQ", "是", None, None, None),
+        ("XN002", "X_SMALL", "X_EQUAL", "LE", "是", None, None, None),
+        ("XN003", "X_EQUAL", "X_SMALL", "GE", "是", None, None, None),
+        ("XN004", "X_SMALL", "X_EQUAL", "RATIO", "是", "80%", "100%", None),
+        ("XN005", "X_LEFT", "X_EQUAL", "CONDITIONAL", "是", None, None, "1"),
+        ("XN006", "X_LEFT", "X_EQUAL", "EQ", "否", None, None, None),
+    ):
+        tie.append((rule_id, "附注间", left, right, "0.01", enabled, "", "",
+                    "附注之间勾稽", operator, low, high, condition))
+    book.save(rules)
+    _, results = check(get, report, rules, tmp_path / "out", scope="附注之间勾稽检查", recalculate=False)
+    lookup = {item.rule_id: item for item in results}
+    assert sum(code.startswith("XN") for code in lookup) == 6
+    assert all(lookup[code].status == PASS for code in ("XN001", "XN002", "XN003", "XN004", "XN005")), {
+        code: (lookup[code].status, lookup[code].reason) for code in ("XN001", "XN002", "XN003", "XN004", "XN005")
+    }
+    assert lookup["XN006"].status == PENDING
+    assert lookup["XN001"].internal_type == "CROSS_NOTE"
+    assert {source.sheet for source in lookup["XN001"].sources} == {"附注一", "附注二"}
+    assert "比例 → 0.9" in lookup["XN004"].expression
 
 
 def test_wrong_total_and_blank(tmp_path):

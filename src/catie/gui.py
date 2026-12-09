@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 
 from .bindings import confirm_location, suggest_locations
+from .get_generator import generate_get
 from .light import check, load_rules
 
 
@@ -24,8 +25,19 @@ def main():
         "异常": ("#FDECEC", "#A92323"),
         "无法检查": ("#FFF1D6", "#805400"),
         "未填写/待确认": ("#EAF2FF", "#1855A3"),
+        "待确认/未启用": ("#F3EAFB", "#69408F"),
         "不适用": ("#F1F3F5", "#58616B"),
     }
+
+    class JumpField(QLineEdit):
+        def __init__(self, jump):
+            super().__init__()
+            self.jump = jump
+            self.setReadOnly(True)
+
+        def mouseDoubleClickEvent(self, event):
+            self.jump()
+            super().mouseDoubleClickEvent(event)
 
     class Worker(QThread):
         done = Signal(object, object, str)
@@ -40,6 +52,20 @@ def main():
                 self.done.emit(path, results, "")
             except Exception as error:
                 self.done.emit(None, None, str(error))
+
+    class GetWorker(QThread):
+        done = Signal(str, str)
+
+        def __init__(self, word, output):
+            super().__init__()
+            self.word, self.output = word, output
+
+        def run(self):
+            try:
+                path, count = generate_get(self.word, self.output)
+                self.done.emit(f"已生成 {count} 张附注表格：{path}", "")
+            except Exception as error:
+                self.done.emit("", str(error))
 
     class Window(QMainWindow):
         def __init__(self):
@@ -61,7 +87,7 @@ def main():
             self.rules_path = self._path(form, "CATIE 检查规则", False)
             self.out_path = self._path(form, "结果目录", True)
             self.scope = QComboBox()
-            self.scope.addItems(["全部", "附注检查", "纵向加计", "横向加计", "勾稽"])
+            self.scope.addItems(["全部", "附注检查", "纵向加计", "横向加计", "勾稽", "附注之间勾稽检查"])
             form.addRow("检查范围", self.scope)
             self.report_scope = QComboBox()
             self.report_scope.addItems(["请选择", "合并", "母公司"])
@@ -79,6 +105,9 @@ def main():
             self.bind = QPushButton("识别并确认待绑定位置")
             self.bind.clicked.connect(self._binding_dialog)
             buttons.addWidget(self.bind)
+            self.generate = QPushButton("从 Word 生成 GET")
+            self.generate.clicked.connect(self._generate_get)
+            buttons.addWidget(self.generate)
             self.export = QPushButton("打开结果文件")
             self.export.clicked.connect(self._open_result)
             self.export.setEnabled(False)
@@ -90,6 +119,8 @@ def main():
                 for label, (background, foreground) in status_colors.items()))
             layout.addWidget(legend)
             self.table = QTableWidget(0, 11)
+            self.table.setStyleSheet(
+                "QTableWidget::item:selected { background-color: #D5E5F7; color: #172B45; }")
             self.table.setHorizontalHeaderLabels(["规则", "类型", "状态", "核对对象", "逻辑说明", "计算过程",
                                                   "左侧", "右侧", "差异", "修改位置", "原因/来源"])
             self.table.setColumnWidth(3, 180)
@@ -102,6 +133,12 @@ def main():
             self.table.cellDoubleClicked.connect(self._jump)
             layout.addWidget(self.table)
             layout.addWidget(QLabel("规则详情"))
+            jump_form = QFormLayout()
+            layout.addLayout(jump_form)
+            self.target_jump = JumpField(lambda: self._jump_to(self.table.currentRow(), True))
+            self.source_jump = JumpField(lambda: self._jump_to(self.table.currentRow(), False))
+            jump_form.addRow("修改位置（双击跳转）", self.target_jump)
+            jump_form.addRow("来源位置（双击跳转）", self.source_jump)
             self.detail = QTextEdit()
             self.detail.setReadOnly(True)
             self.detail.setMinimumHeight(190)
@@ -217,6 +254,29 @@ def main():
             confirm.clicked.connect(save_binding)
             dialog.exec()
 
+        def _generate_get(self):
+            word = QFileDialog.getOpenFileName(self, "选择 Word 附注模板", "", "Word (*.docx)")[0]
+            if not word:
+                return
+            output = QFileDialog.getSaveFileName(self, "新 GET 工作簿", "", "Excel (*.xlsx)")[0]
+            if not output:
+                return
+            self.generate.setEnabled(False)
+            self.status.setText("正在按 Word 原始网格生成 GET……")
+            self.get_worker = GetWorker(word, output)
+
+            def finished(message, error):
+                self.generate.setEnabled(True)
+                if error:
+                    self.status.setText(error)
+                    QMessageBox.warning(self, "GET 生成失败", error)
+                else:
+                    self.status.setText(message)
+                    self.get_path.setText(output)
+
+            self.get_worker.done.connect(finished)
+            self.get_worker.start()
+
         def _finished(self, path, results, error):
             self.start.setEnabled(True)
             if error:
@@ -237,6 +297,7 @@ def main():
                     cell = QTableWidgetItem("" if value is None else str(value))
                     background, foreground = status_colors.get(item.status, ("#FFFFFF", "#263238"))
                     cell.setBackground(QColor(background))
+                    cell.setForeground(QColor("#243041"))
                     if col == 2:
                         cell.setForeground(QColor(foreground))
                         font = cell.font()
@@ -250,8 +311,12 @@ def main():
         def _show_detail(self, row):
             if row < 0 or row >= len(self.results):
                 self.detail.clear()
+                self.target_jump.clear()
+                self.source_jump.clear()
                 return
             item = self.results[row]
+            self.target_jump.setText(item.edit_location)
+            self.source_jump.setText(item.source_location)
             background, foreground = status_colors.get(item.status, ("#FFFFFF", "#263238"))
             self.detail.setStyleSheet(
                 f"QTextEdit {{ background-color: {background}; border: 1px solid {foreground}; color: #263238; }}")
@@ -271,10 +336,24 @@ def main():
                 import os
                 os.startfile(self.output)
 
-        def _jump(self, row, _column):
-            if row >= len(self.results) or not self.results[row].sources:
+        def _jump(self, row, column):
+            self._jump_to(row, column != 10)
+
+        def _jump_to(self, row, target):
+            if row < 0 or row >= len(self.results) or not self.results[row].sources:
                 return
-            source = self.results[row].sources[-1]
+            item = self.results[row]
+            wanted = item.edit_location if target else item.source_location
+            matching = [origin for origin in item.sources
+                        if f"{origin.sheet}!{origin.address}" in wanted]
+            if target:
+                source = matching[0] if matching else item.sources[-1]
+            else:
+                target_sources = [origin for origin in item.sources
+                                  if f"{origin.sheet}!{origin.address}" in item.edit_location]
+                alternatives = [origin for origin in item.sources if origin not in target_sources]
+                source = next((origin for origin in matching if origin in alternatives),
+                              alternatives[0] if alternatives else item.sources[0])
             try:
                 import pythoncom
                 from win32com.client import DispatchEx

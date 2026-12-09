@@ -17,7 +17,7 @@ from .money import parse_money
 
 
 SHEETS = ("01_基础参数", "02_数据定位", "03_纵横向检查", "04_勾稽检查", "05_自动识别")
-PASS, FAIL, SKIP, UNFILLED, NA = "通过", "异常", "无法检查", "未填写/待确认", "不适用"
+PASS, FAIL, SKIP, UNFILLED, NA, PENDING = "通过", "异常", "无法检查", "未填写/待确认", "不适用", "待确认/未启用"
 
 
 @dataclass(frozen=True)
@@ -51,6 +51,7 @@ class Result:
     suggestion: str = ""
     current_amount: Decimal | None = None
     expected_amount: Decimal | None = None
+    internal_type: str = ""
 
 
 class Unavailable(ValueError):
@@ -522,15 +523,18 @@ def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report
         except Unavailable as error:
             failures[code] = str(error)
     for sheet_name, no, rule in rules:
-        category = "纵向加计" if sheet_name == SHEETS[2] and _text(rule.get("检查类型")) == "纵向" else "横向加计" if sheet_name == SHEETS[2] else "勾稽"
-        if scope != "全部" and scope not in {category, "附注检查" if category in {"纵向加计", "横向加计"} else category}:
-            continue
         rule_id = _text(rule.get("规则编号"))
+        is_cross_note = sheet_name == SHEETS[3] and (rule_id.startswith("XN") or _text(rule.get("检查类型")) in {"附注之间勾稽", "CROSS_NOTE"})
+        category = ("纵向加计" if sheet_name == SHEETS[2] and _text(rule.get("检查类型")) == "纵向" else
+                    "横向加计" if sheet_name == SHEETS[2] else
+                    "附注之间勾稽检查" if is_cross_note else "勾稽")
+        if scope != "全部" and scope not in {category, "勾稽" if is_cross_note else "附注检查" if category in {"纵向加计", "横向加计"} else category}:
+            continue
         if sheet_name == SHEETS[2] and _text(rule.get("检查类型")) not in {"纵向", "横向"}:
             results.append(Result(rule_id, category, SKIP, reason="检查类型须为纵向或横向"))
             continue
         if not _enabled(rule.get("启用")):
-            results.append(Result(rule_id, category, NA, reason="规则未启用"))
+            results.append(Result(rule_id, category, PENDING, reason="规则未启用，待确认口径与定位"))
             continue
         rule_scope = _text(rule.get("报表范围"))
         if rule_scope and rule_scope != _text(report_scope):
@@ -569,13 +573,55 @@ def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report
                 right, right_sources = _expression(target, facts, sources, default_kind, default_sheet, units)
             origins = tuple(dict.fromkeys((*left_sources, *right_sources)))
             is_ratio = any(sources[origin.kind].is_percent(origin) for origin in origins)
-            specific = _number(rule.get("容差")) if sheet_name == SHEETS[3] else None
-            rule_tolerance = specific if specific is not None else _number(params.get("比例检查容差")) if is_ratio else tolerance
+            operator = _text(rule.get("运算符") or rule.get("规则类型") or rule.get("比较方式")) or "EQ"
+            if operator == "EQ" and _text(rule.get("检查类型")) in {"EQ", "LE", "GE", "RATIO", "CONDITIONAL"}:
+                operator = _text(rule.get("检查类型"))
+            if operator == "RATIO":
+                specific = _number(rule.get("比例容差"))
+                configured = _number(params.get("比例检查容差"))
+                rule_tolerance = specific if specific is not None else configured if configured is not None else Decimal(0)
+            else:
+                specific = _number(rule.get("容差")) if sheet_name == SHEETS[3] else None
+                rule_tolerance = specific if specific is not None else _number(params.get("比例检查容差")) if is_ratio else tolerance
             if rule_tolerance is None or rule_tolerance < 0:
                 raise Unavailable("容差无效")
             diff = left - right
-            results.append(Result(rule_id, category, PASS if abs(diff) <= rule_tolerance else FAIL,
-                                  f"{expression} → {left}; {target} → {right}", left, right, diff,
+            if operator not in {"EQ", "LE", "GE", "RATIO", "CONDITIONAL"}:
+                raise Unavailable(f"不支持的规则运算符: {operator}")
+            if operator == "LE":
+                passed = diff <= rule_tolerance
+            elif operator == "GE":
+                passed = diff >= -rule_tolerance
+            elif operator == "RATIO":
+                if right == 0:
+                    raise Unavailable("比例规则分母为零")
+                ratio = left / right
+                lower = _number(rule.get("比例下限"))
+                upper = _number(rule.get("比例上限"))
+                if lower is None and upper is None:
+                    raise Unavailable("比例规则须配置比例下限或比例上限")
+                passed = (lower is None or ratio >= lower - rule_tolerance) and (upper is None or ratio <= upper + rule_tolerance)
+            elif operator == "CONDITIONAL":
+                condition_expr = _text(rule.get("条件表达式"))
+                if not condition_expr:
+                    raise Unavailable("条件规则缺少条件表达式")
+                condition_value, condition_sources = _expression(condition_expr, facts, sources, default_kind, default_sheet, units)
+                if condition_value == 0:
+                    results.append(Result(rule_id, category, NA, f"{condition_expr} = 0", left, right, diff,
+                                          "条件不成立", tuple(dict.fromkeys((*origins, *condition_sources)))))
+                    continue
+                comparison = _text(rule.get("条件成立比较")) or "EQ"
+                if comparison not in {"EQ", "LE", "GE"}:
+                    raise Unavailable("条件成立比较须为 EQ、LE 或 GE")
+                passed = (abs(diff) <= rule_tolerance if comparison == "EQ" else
+                          diff <= rule_tolerance if comparison == "LE" else diff >= -rule_tolerance)
+            else:
+                passed = abs(diff) <= rule_tolerance
+            process = f"{expression} → {left}; {target} → {right}"
+            if operator == "RATIO":
+                process += f"; 比例 → {ratio}"
+            results.append(Result(rule_id, category, PASS if passed else FAIL,
+                                  process, left, right, diff,
                                   sources=origins))
         except (Unavailable, ValueError, KeyError, ZeroDivisionError) as error:
             reasons = "; ".join(f"{code}: {reason}" for code, reason in failures.items()
@@ -653,7 +699,9 @@ def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report
                   for sheet_name, _, rule in rules}
     related_items = {_text(rule.get("右侧表达式")): _text(rule.get("检查事项"))
                      for sheet_name, _, rule in rules if sheet_name == SHEETS[3]}
-    described = [_describe_result(item, *rule_index[item.rule_id], locations, related_items)
+    described = [replace(_describe_result(item, *rule_index[item.rule_id], locations, related_items),
+                         internal_type="CROSS_NOTE" if item.rule_id.startswith("XN") else
+                         _text(rule_index[item.rule_id][1].get("运算符") or rule_index[item.rule_id][1].get("规则类型")) or "EQ")
                  if item.rule_id in rule_index else item for item in results]
     return described, coverage
 
@@ -669,7 +717,7 @@ def check(get_path: Path, report_path: Path, rules_path: Path, out: Path,
         tolerance = _number(params.get("金额检查容差"))
     if tolerance is None or tolerance < 0:
         raise ValueError("金额容差须为非负数")
-    if scope not in {"全部", "附注检查", "纵向加计", "横向加计", "勾稽"}:
+    if scope not in {"全部", "附注检查", "纵向加计", "横向加计", "勾稽", "附注之间勾稽检查"}:
         raise ValueError("检查范围无效")
     if report_scope not in {None, "合并", "母公司"}:
         raise ValueError("报表口径须为合并或母公司")
@@ -705,7 +753,7 @@ def _export(path, results, coverage, inputs, tolerance):
     summary = book.active
     summary.title = "Summary"
     summary.append(("状态", "数量"))
-    for status in (PASS, FAIL, SKIP, UNFILLED, NA):
+    for status in (PASS, FAIL, SKIP, UNFILLED, PENDING, NA):
         summary.append((status, sum(item.status == status for item in results)))
     summary.append(("金额容差（元）", str(tolerance)))
     sheet = book.create_sheet("Results")

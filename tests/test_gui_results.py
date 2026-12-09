@@ -29,6 +29,8 @@ def test_result_table_and_detail_panel(tmp_path, monkeypatch):
     assert window.table.item(0, 3).text() == "货币资金附注期末合计"
     assert window.table.item(0, 2).background().color().name() != window.table.item(1, 2).background().color().name()
     assert window.table.item(0, 2).font().bold()
+    assert window.table.item(0, 3).foreground().color().name() == "#243041"
+    assert "color: #172B45" in window.table.styleSheet()
     assert "修改建议：复核附注合计" in window.detail.toPlainText()
     assert "当前金额：100" in window.detail.toPlainText()
     window.table.setCurrentCell(1, 0)
