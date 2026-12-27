@@ -303,7 +303,18 @@ def _expression(expression: str, facts, sources, default_kind: str, default_shee
                 raise Unavailable("SUM 区间无效或过大")
             total = Decimal(0)
             for row in range(top, bottom + 1):
-                label = _text(source.formulas[sheet].cell(row, max(1, left - 1)).value)
+                label = ""
+                # Period columns share a label column. The adjacent column may
+                # be another amount (including numeric text), not a row label.
+                for label_col in range(left - 1, 0, -1):
+                    label_cell = source.formulas[sheet].cell(row, label_col)
+                    if label_cell.data_type == "f" or not isinstance(label_cell.value, str):
+                        continue
+                    try:
+                        _number(label_cell.value)
+                    except ValueError:
+                        label = re.sub(r"\s+", "", _text(label_cell.value))
+                        break
                 if "其中" in label:
                     continue
                 if "小计" in label or "合计" in label or "总计" in label:
@@ -535,6 +546,44 @@ def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report
                       sheet_name == SHEETS[2] and target in facts and "目标有值时空白明细按零" in condition)
         left = right = None
         left_sources = right_sources = ()
+        referenced_codes = [code for code in locations
+                            if re.search(rf"(?<!\w){re.escape(code)}(?!\w)", expression + " " + target)]
+        blocked = [(code, failures[code]) for code in referenced_codes
+                   if code in failures and code not in missing]
+        if blocked:
+            # Configuration failures take precedence over blank detail cells. In
+            # particular, an incompatible scope must never look like missing data.
+            origins = tuple(Source(_text(locations[code].get("文件类型")).upper(),
+                                   sources[_text(locations[code].get("文件类型")).upper()].original,
+                                   _text(locations[code].get("工作表")), _text(locations[code].get("单元格")))
+                            for code, _ in blocked
+                            if _text(locations[code].get("文件类型")).upper() in sources
+                            and _text(locations[code].get("单元格")))
+            results.append(Result(rule_id, category, SKIP, f"{expression} = {target}",
+                                  reason="取数配置不匹配: " + "; ".join(f"{code}: {reason}" for code, reason in blocked),
+                                  sources=origins))
+            continue
+        if sheet_name == SHEETS[2] and "全空不适用" in condition:
+            # Honour this explicit rule option only when every referenced amount
+            # is truly blank. Zero amounts, formulas without caches and failed
+            # locations cannot establish non-applicability.
+            probe_facts = {**facts, **{code: (Decimal(0), origin) for code, origin in missing.items()}}
+            try:
+                _, probe_left = _expression(expression, probe_facts, sources, default_kind, default_sheet,
+                                             units, blank_zero=True)
+                _, probe_right = _expression(target, probe_facts, sources, default_kind, default_sheet,
+                                              units, blank_zero=True)
+                probe_origins = tuple(dict.fromkeys((*probe_left, *probe_right)))
+                if probe_origins and all(
+                    sources[o.kind].formulas[o.sheet][o.address].data_type != "f"
+                    and not _text(sources[o.kind].values[o.sheet][o.address].value)
+                    for o in probe_origins
+                ):
+                    results.append(Result(rule_id, category, NA, f"{expression} = {target}",
+                                          reason="规则明确全空不适用：合计及全部参与明细均为空", sources=probe_origins))
+                    continue
+            except (Unavailable, ValueError, KeyError, ZeroDivisionError):
+                pass
         try:
             left, left_sources = _expression(expression, facts, sources, default_kind, default_sheet,
                                              units, blank_zero=blank_zero)
@@ -718,11 +767,12 @@ def check(get_path: Path, report_path: Path, rules_path: Path, out: Path,
     destination = output / uuid4().hex
     destination.mkdir(parents=True, exist_ok=False)
     target = destination / "checks.xlsx"
-    _export(target, results, coverage, inputs, tolerance)
+    _export(target, results, coverage, inputs, tolerance,
+            report_scope=report_scope, rule_scope=params.get("报表范围"), recalculate=recalculate)
     return target, results
 
 
-def _export(path, results, coverage, inputs, tolerance):
+def _export(path, results, coverage, inputs, tolerance, *, report_scope=None, rule_scope=None, recalculate=None):
     book = Workbook()
     summary = book.active
     summary.title = "Summary"
@@ -756,5 +806,8 @@ def _export(path, results, coverage, inputs, tolerance):
     for label, source in (("GET", inputs[0]), ("REPORT", inputs[1]), ("RULES", inputs[2])):
         info.append((label + "_path", str(source.resolve())))
         info.append((label + "_sha256", sha256(source.read_bytes()).hexdigest()))
+    info.append(("selected_report_scope", report_scope))
+    info.append(("configured_report_scope", rule_scope))
+    info.append(("recalculate_requested", recalculate))
     book.save(path)
     book.close()

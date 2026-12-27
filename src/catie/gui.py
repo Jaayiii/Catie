@@ -307,7 +307,9 @@ def main():
                     self.table.setItem(row, col, cell)
             if results:
                 self.table.setCurrentCell(0, 0)
-            self.status.setText(f"完成：{len(results)} 项检查；结果已导出至 {path}")
+            mismatched = sum("取数配置不匹配" in item.reason for item in results)
+            hint = f"；{mismatched} 项取数配置不匹配，请核对规则模板、报表口径及定位" if mismatched else ""
+            self.status.setText(f"完成：{len(results)} 项检查{hint}；结果已导出至 {path}")
 
         def _show_detail(self, row):
             if row < 0 or row >= len(self.results):

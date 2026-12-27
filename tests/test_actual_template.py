@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from openpyxl import load_workbook
 
-from catie.light import PASS, PENDING, SKIP, UNFILLED, check, load_rules
+from catie.light import NA, PASS, PENDING, SKIP, UNFILLED, check, load_rules
 
 
 @pytest.mark.parametrize("cash_amount", [None, Decimal("1000")], ids=["blank-template", "filled-cash"])
@@ -50,7 +50,7 @@ def test_actual_template_reference_counts(tmp_path, cash_amount):
     assert output.is_file()
     assert len(results) == 426
     if cash_amount is None:
-        assert Counter(result.status for result in results) == {SKIP: 28, UNFILLED: 398}
+        assert Counter(result.status for result in results) == {NA: 280, SKIP: 28, UNFILLED: 118}
     assert all(result.sources for result in results)
     c001, c002 = results[:2]
     assert c001.object_name == "货币资金附注期末合计"
@@ -60,9 +60,9 @@ def test_actual_template_reference_counts(tmp_path, cash_amount):
     assert c002.edit_location == "明细情况!C8"
     for result in (c001, c002):
         if cash_amount is None:
-            assert result.status == UNFILLED
+            assert result.status == NA
             assert result.left is None and result.right is None
-            assert "金额缺失" in result.reason
+            assert "全空不适用" in result.reason
         else:
             assert result.status == PASS
             assert result.left == result.right == cash_amount

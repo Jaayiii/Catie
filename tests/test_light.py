@@ -336,3 +336,65 @@ def test_ambiguous_candidates_and_safety_rules_do_not_auto_check(tmp_path):
     assert len(suggestions.candidates) == 2
     _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
     assert not any(item.rule_id.startswith("AUTO:") for item in results)
+
+
+def test_scope_mismatch_precedes_blank_detail(tmp_path):
+    get, report, rules = make_books(tmp_path)
+    book = load_workbook(get)
+    book["附注一"]["B2"] = None
+    book.save(get)
+    book = load_workbook(rules)
+    book["01_基础参数"].append(("报表范围", "单体", ""))
+    book.save(rules)
+    output, results = check(get, report, rules, tmp_path / "out", report_scope="合并", recalculate=False)
+    cast = next(r for r in results if r.rule_id == "CAST")
+    assert cast.status == SKIP
+    assert "取数配置不匹配" in cast.reason and "报表范围" in cast.reason
+    assert "金额缺失" not in cast.reason
+    saved = load_workbook(output, data_only=True)
+    info = dict(saved["RunInfo"].values)
+    assert info["selected_report_scope"] == "合并"
+    assert info["configured_report_scope"] == "单体"
+    saved.close()
+
+
+def test_explicit_all_blank_inapplicable_does_not_hide_data(tmp_path):
+    get, report, rules = make_books(tmp_path)
+    book = load_workbook(rules)
+    book["03_纵横向检查"]["H2"] = "目标有值时空白明细按零；全空不适用"
+    book.save(rules)
+    for amount, expected in ((None, NA), (0, PASS), (800, PASS)):
+        book = load_workbook(get)
+        book["附注一"]["B2"] = amount
+        book["附注一"]["B3"] = None
+        book["附注一"]["B5"] = amount
+        book.save(get)
+        _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+        by_id = {r.rule_id: r for r in results}
+        assert by_id["CAST"].status == expected
+        # An unrelated non-zero report still needs its missing note investigated.
+        if amount is None:
+            assert by_id["TIE"].status == SKIP
+    book = load_workbook(get)
+    book["附注一"]["B2"] = "=1+1"
+    book["附注一"]["B5"] = None
+    book.save(get)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    assert next(r for r in results if r.rule_id == "CAST").status == SKIP
+
+
+def test_sum_prior_period_uses_labels_beyond_adjacent_amount_column(tmp_path):
+    get, report, rules = make_books(tmp_path)
+    book = load_workbook(get)
+    ws = book["附注一"]
+    for row, value in ((2, 1000), (3, -200), (4, 50), (5, 800)):
+        ws.cell(row, 3, value)
+    book.save(get)
+    book = load_workbook(rules)
+    book["02_数据定位"]["D2"] = "C5"
+    book["03_纵横向检查"]["E2"] = "SUM(C2:C4)"
+    book.save(rules)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    cast = next(r for r in results if r.rule_id == "CAST")
+    assert cast.status == PASS and cast.left == Decimal(800)
+    assert all(s.address != "C4" for s in cast.sources)
