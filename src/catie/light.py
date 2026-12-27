@@ -798,10 +798,14 @@ def _export(path, results, coverage, inputs, tolerance, *, report_scope=None, ru
             target_source = item.sources[-1]
             sheet.cell(sheet.max_row, 10).hyperlink = f"file:///{target_source.path.as_posix()}#'{target_source.sheet}'!{target_source.address}"
             sheet.cell(sheet.max_row, 10).style = "Hyperlink"
+    sheet.auto_filter.ref = sheet.dimensions
+    sheet.freeze_panes = "A2"
     coverage_sheet = book.create_sheet("Coverage")
     coverage_sheet.append(("工作表或编码", "覆盖状态", "原因"))
     for item in coverage:
         coverage_sheet.append(item)
+    coverage_sheet.auto_filter.ref = coverage_sheet.dimensions
+    coverage_sheet.freeze_panes = "A2"
     info = book.create_sheet("RunInfo")
     for label, source in (("GET", inputs[0]), ("REPORT", inputs[1]), ("RULES", inputs[2])):
         info.append((label + "_path", str(source.resolve())))

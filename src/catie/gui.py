@@ -12,11 +12,12 @@ from .excel_io import EXCEL_FILTER
 
 def main():
     try:
-        from PySide6.QtCore import QThread, Signal
+        from PySide6.QtCore import QThread, Signal, Qt
         from PySide6.QtGui import QColor
-        from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
+        from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+                                       QDialogButtonBox, QFileDialog, QFormLayout, QListWidget, QListWidgetItem,
                                        QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-                                       QMessageBox, QPushButton, QTableWidget,
+                                       QMessageBox, QPushButton, QSplitter, QStyle, QTableWidget,
                                        QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget)
     except ImportError as error:
         raise RuntimeError("图形界面需要 PySide6；请安装 audit-catie[gui]") from error
@@ -72,9 +73,10 @@ def main():
         def __init__(self):
             super().__init__()
             self.setWindowTitle("CATIE Excel 勾稽检查")
-            self.resize(1280, 760)
+            self.resize(1440, 900)
             self.worker = None
             self.results = []
+            self.column_filters = {}
             self.output = None
             self.excel = None
             self.books = {}
@@ -115,15 +117,56 @@ def main():
             buttons.addWidget(self.export)
             self.status = QLabel("双击结果行可在 Excel 中定位来源单元格")
             layout.addWidget(self.status)
-            legend = QLabel("　".join(
-                f'<span style="background:{background};color:{foreground};padding:3px 8px;">{label}</span>'
-                for label, (background, foreground) in status_colors.items()))
-            layout.addWidget(legend)
+            legend = QHBoxLayout()
+            layout.addLayout(legend)
+            self.status_buttons = {}
+            for label, (background, foreground) in {"全部": ("#EEF2F7", "#334155"), **status_colors}.items():
+                button = QPushButton(f"{label} (0)")
+                button.setCheckable(True)
+                button.setChecked(label == "全部")
+                button.setToolTip((f"按{label}状态筛选" if label != "全部" else "显示全部状态")
+                                  + "；可与其他条件组合，数量为全部结果中的数量")
+                button.setStyleSheet(
+                    f"QPushButton {{ background: {background}; color: {foreground}; padding: 6px 8px;"
+                    " border: 1px solid transparent; border-radius: 4px; }"
+                    f"QPushButton:checked {{ border: 2px solid {foreground}; font-weight: bold; }}")
+                button.clicked.connect(lambda _checked=False, status=label: self._select_status(status))
+                self.status_buttons[label] = button
+                legend.addWidget(button)
+            filters = QHBoxLayout()
+            layout.addLayout(filters)
+            filters.addWidget(QLabel("结果筛选"))
+            self.status_filter = QComboBox()
+            self.status_filter.addItems(["全部状态", *status_colors])
+            filters.addWidget(self.status_filter)
+            self.category_filter = QComboBox()
+            self.category_filter.addItem("全部类型")
+            filters.addWidget(self.category_filter)
+            self.keyword_filter = QLineEdit()
+            self.keyword_filter.setPlaceholderText("搜索规则、对象、位置或原因；多个关键词用空格分隔")
+            self.keyword_filter.setClearButtonEnabled(True)
+            filters.addWidget(self.keyword_filter, 1)
+            self.reset_filters = QPushButton("清除筛选")
+            self.reset_filters.clicked.connect(self._reset_filters)
+            filters.addWidget(self.reset_filters)
+            self.filter_count = QLabel("显示 0 / 0 项")
+            filters.addWidget(self.filter_count)
+            self.status_filter.currentTextChanged.connect(self._apply_filters)
+            self.category_filter.currentTextChanged.connect(self._apply_filters)
+            self.keyword_filter.textChanged.connect(self._apply_filters)
             self.table = QTableWidget(0, 11)
             self.table.setStyleSheet(
                 "QTableWidget::item:selected { background-color: #D5E5F7; color: #172B45; }")
-            self.table.setHorizontalHeaderLabels(["规则", "类型", "状态", "核对对象", "逻辑说明", "计算过程",
-                                                  "左侧", "右侧", "差异", "修改位置", "原因/来源"])
+            self.result_headers = ["规则", "类型", "状态", "核对对象", "逻辑说明", "计算过程",
+                                   "左侧", "右侧", "差异", "修改位置", "原因/来源"]
+            self.table.setHorizontalHeaderLabels(self.result_headers)
+            for col in range(len(self.result_headers)):
+                self.table.horizontalHeaderItem(col).setIcon(self.style().standardIcon(QStyle.SP_ArrowDown))
+            self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+            self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+            self.table.horizontalHeader().sectionClicked.connect(self._column_filter_dialog)
+            self.table.horizontalHeader().setToolTip("点击列标题，按本列取值筛选；● 表示该列已筛选")
             self.table.setColumnWidth(3, 180)
             self.table.setColumnWidth(4, 260)
             self.table.setColumnWidth(5, 270)
@@ -132,19 +175,151 @@ def main():
             self.table.currentCellChanged.connect(lambda row, _col, _previous_row, _previous_col:
                                                   self._show_detail(row))
             self.table.cellDoubleClicked.connect(self._jump)
-            layout.addWidget(self.table)
-            layout.addWidget(QLabel("规则详情"))
+            self.result_splitter = QSplitter(Qt.Vertical)
+            layout.addWidget(self.result_splitter, 1)
+            self.result_splitter.addWidget(self.table)
+            detail_panel = QWidget()
+            detail_layout = QVBoxLayout(detail_panel)
+            detail_layout.setContentsMargins(0, 0, 0, 0)
+            self.result_splitter.addWidget(detail_panel)
+            detail_layout.addWidget(QLabel("规则详情"))
             jump_form = QFormLayout()
-            layout.addLayout(jump_form)
+            detail_layout.addLayout(jump_form)
             self.target_jump = JumpField(lambda: self._jump_to(self.table.currentRow(), True))
             self.source_jump = JumpField(lambda: self._jump_to(self.table.currentRow(), False))
             jump_form.addRow("修改位置（双击跳转）", self.target_jump)
             jump_form.addRow("来源位置（双击跳转）", self.source_jump)
             self.detail = QTextEdit()
             self.detail.setReadOnly(True)
-            self.detail.setMinimumHeight(190)
+            self.detail.setMinimumHeight(110)
             self.detail.setPlaceholderText("选择一条检查结果查看完整说明、取数位置和修改建议")
-            layout.addWidget(self.detail)
+            detail_layout.addWidget(self.detail)
+            self.result_splitter.setStretchFactor(0, 3)
+            self.result_splitter.setStretchFactor(1, 1)
+            self.result_splitter.setSizes([380, 190])
+
+        def _select_status(self, status):
+            self.status_filter.setCurrentIndex(0 if status == "全部" else self.status_filter.findText(status))
+            self._apply_filters()
+
+        def _reset_filters(self):
+            self.column_filters.clear()
+            for control in (self.status_filter, self.category_filter, self.keyword_filter):
+                control.blockSignals(True)
+            self.status_filter.setCurrentIndex(0)
+            self.category_filter.setCurrentIndex(0)
+            self.keyword_filter.clear()
+            for control in (self.status_filter, self.category_filter, self.keyword_filter):
+                control.blockSignals(False)
+            self._apply_filters()
+
+        def _column_values(self, column):
+            return sorted({self.table.item(row, column).text() for row in range(self.table.rowCount())},
+                          key=str.casefold)
+
+        def _set_column_filter(self, column, values):
+            values = set(values)
+            if values == set(self._column_values(column)):
+                self.column_filters.pop(column, None)
+            else:
+                self.column_filters[column] = values
+            self._apply_filters()
+
+        def _column_filter_dialog(self, column):
+            if not self.results:
+                return
+            dialog = QDialog(self)
+            dialog.setWindowTitle(f"筛选：{self.result_headers[column]}")
+            dialog.resize(480, 430)
+            layout = QVBoxLayout(dialog)
+            search = QLineEdit()
+            search.setPlaceholderText("搜索本列取值")
+            layout.addWidget(search)
+            options = QListWidget()
+            options.setObjectName("column_filter_values")
+            layout.addWidget(options)
+            selected = self.column_filters.get(column)
+            for value in self._column_values(column):
+                item = QListWidgetItem(value or "（空白）", options)
+                item.setData(Qt.UserRole, value)
+                item.setToolTip(value or "空白单元格")
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if selected is None or value in selected else Qt.Unchecked)
+
+            def search_values(text):
+                for index in range(options.count()):
+                    item = options.item(index)
+                    item.setHidden(text.casefold() not in item.text().casefold())
+
+            search.textChanged.connect(search_values)
+            choices = QHBoxLayout()
+            layout.addLayout(choices)
+
+            def select_visible(checked):
+                for index in range(options.count()):
+                    item = options.item(index)
+                    if not item.isHidden():
+                        item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+
+            for title, checked in (("勾选搜索结果", True), ("取消勾选搜索结果", False)):
+                button = QPushButton(title)
+                button.clicked.connect(lambda _=False, checked=checked: select_visible(checked))
+                choices.addWidget(button)
+            only_search = QPushButton("仅勾选搜索结果")
+
+            def select_only_search():
+                for index in range(options.count()):
+                    item = options.item(index)
+                    item.setCheckState(Qt.Unchecked if item.isHidden() else Qt.Checked)
+
+            only_search.clicked.connect(select_only_search)
+            choices.addWidget(only_search)
+            actions = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            actions.button(QDialogButtonBox.Ok).setText("应用筛选")
+            actions.button(QDialogButtonBox.Cancel).setText("取消")
+            actions.accepted.connect(dialog.accept)
+            actions.rejected.connect(dialog.reject)
+            layout.addWidget(actions)
+            if dialog.exec() == QDialog.Accepted:
+                self._set_column_filter(column, {options.item(i).data(Qt.UserRole)
+                                                for i in range(options.count())
+                                                if options.item(i).checkState() == Qt.Checked})
+
+        def _apply_filters(self, *_):
+            status = self.status_filter.currentText() if self.status_filter.currentIndex() > 0 else None
+            category = self.category_filter.currentText() if self.category_filter.currentIndex() > 0 else None
+            words = self.keyword_filter.text().casefold().split()
+            visible = []
+            for row, result in enumerate(self.results):
+                cells = [self.table.item(row, col).text() for col in range(self.table.columnCount())]
+                text = "\n".join([*cells, result.suggestion, result.source_location,
+                                   result.left_meaning, result.right_meaning]).casefold()
+                matches = ((status is None or result.status == status)
+                           and (category is None or result.category == category)
+                           and all(word in text for word in words)
+                           and all(cells[col] in values for col, values in self.column_filters.items()))
+                self.table.setRowHidden(row, not matches)
+                if matches:
+                    visible.append(row)
+            for label, button in self.status_buttons.items():
+                count = len(self.results) if label == "全部" else sum(r.status == label for r in self.results)
+                button.setText(f"{label} ({count})")
+                button.setChecked(label == (status or "全部"))
+            for col, title in enumerate(self.result_headers):
+                self.table.horizontalHeaderItem(col).setText(title + (" ●" if col in self.column_filters else ""))
+            message = f"显示 {len(visible)} / {len(self.results)} 项"
+            if self.results and not visible:
+                message += "；无匹配结果"
+            self.filter_count.setText(message)
+            current = self.table.currentRow()
+            if visible:
+                row = current if current in visible else visible[0]
+                self.table.setCurrentCell(row, 0)
+                self._show_detail(row)
+            else:
+                self.table.clearSelection()
+                self.table.setCurrentCell(-1, -1)
+                self._show_detail(-1)
 
         def _path(self, form, title, directory):
             box = QWidget()
@@ -287,6 +462,7 @@ def main():
             self.results = results
             self.output = path
             self.export.setEnabled(True)
+            self.table.blockSignals(True)
             self.table.setRowCount(len(results))
             for row, item in enumerate(results):
                 values = (item.rule_id, item.category, item.status, item.object_name,
@@ -305,14 +481,18 @@ def main():
                         font.setBold(True)
                         cell.setFont(font)
                     self.table.setItem(row, col, cell)
-            if results:
-                self.table.setCurrentCell(0, 0)
+            self.table.blockSignals(False)
+            self.category_filter.blockSignals(True)
+            self.category_filter.clear()
+            self.category_filter.addItems(["全部类型", *dict.fromkeys(item.category for item in results)])
+            self.category_filter.blockSignals(False)
+            self._reset_filters()
             mismatched = sum("取数配置不匹配" in item.reason for item in results)
             hint = f"；{mismatched} 项取数配置不匹配，请核对规则模板、报表口径及定位" if mismatched else ""
             self.status.setText(f"完成：{len(results)} 项检查{hint}；结果已导出至 {path}")
 
         def _show_detail(self, row):
-            if row < 0 or row >= len(self.results):
+            if row < 0 or row >= len(self.results) or self.table.isRowHidden(row):
                 self.detail.clear()
                 self.target_jump.clear()
                 self.source_jump.clear()
@@ -343,7 +523,7 @@ def main():
             self._jump_to(row, column != 10)
 
         def _jump_to(self, row, target):
-            if row < 0 or row >= len(self.results) or not self.results[row].sources:
+            if row < 0 or row >= len(self.results) or self.table.isRowHidden(row) or not self.results[row].sources:
                 return
             item = self.results[row]
             wanted = item.edit_location if target else item.source_location

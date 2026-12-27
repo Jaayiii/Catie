@@ -71,6 +71,9 @@ def test_normal_units_export_and_coverage(tmp_path):
     assert result["DISABLED"].status == PENDING
     assert result["AUTO:未配置附注"].status == SKIP
     book = load_workbook(output)
+    assert book["Results"].auto_filter.ref == book["Results"].dimensions
+    assert book["Results"].freeze_panes == "A2"
+    assert book["Coverage"].auto_filter.ref == book["Coverage"].dimensions
     assert book["Results"]["J2"].hyperlink is not None
     assert str((tmp_path / "get.xlsx").resolve().as_posix()) in book["Results"]["J2"].hyperlink.target
     assert any(row[0] == "未配置附注" and row[1] == "未配置"
