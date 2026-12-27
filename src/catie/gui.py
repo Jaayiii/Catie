@@ -7,6 +7,7 @@ import sys
 from .bindings import confirm_location, suggest_locations
 from .get_generator import generate_get
 from .light import check, load_rules
+from .excel_io import EXCEL_FILTER
 
 
 def main():
@@ -154,7 +155,7 @@ def main():
             browse = QPushButton("选择")
             browse.clicked.connect(lambda: edit.setText(
                 QFileDialog.getExistingDirectory(self, title) if directory else
-                QFileDialog.getOpenFileName(self, title, "", "Excel (*.xlsx)")[0]))
+                QFileDialog.getOpenFileName(self, title, "", EXCEL_FILTER)[0]))
             row.addWidget(browse)
             form.addRow(title, box)
             return edit
@@ -258,7 +259,7 @@ def main():
             word = QFileDialog.getOpenFileName(self, "选择 Word 附注模板", "", "Word (*.docx)")[0]
             if not word:
                 return
-            output = QFileDialog.getSaveFileName(self, "新 GET 工作簿", "", "Excel (*.xlsx)")[0]
+            output = QFileDialog.getSaveFileName(self, "新 GET 工作簿", "", EXCEL_FILTER)[0]
             if not output:
                 return
             self.generate.setEnabled(False)
@@ -361,9 +362,10 @@ def main():
                     pythoncom.CoInitialize()
                     self.excel = DispatchEx("Excel.Application")
                     self.excel.Visible = True
+                    self.excel.AutomationSecurity = 3
                 key = str(source.path.resolve())
                 if key not in self.books:
-                    self.books[key] = self.excel.Workbooks.Open(key, UpdateLinks=0, ReadOnly=True)
+                    self.books[key] = self.excel.Workbooks.Open(key, UpdateLinks=0, ReadOnly=True, Editable=True)
                 self.books[key].Activate()
                 self.books[key].Worksheets(source.sheet).Activate()
                 self.excel.Goto(self.books[key].Worksheets(source.sheet).Range(source.address), True)

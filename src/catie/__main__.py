@@ -21,7 +21,7 @@ def main(argv=None):
     run.add_argument("--no-recalculate", action="store_true", help="禁用临时副本 Excel COM 重算")
     generate = command.add_parser("generate-get", help="从 Word 附注表格生成新的 GET 工作簿")
     generate.add_argument("--word", type=Path, required=True)
-    generate.add_argument("--out", type=Path, required=True, help="新的 .xlsx 文件路径")
+    generate.add_argument("--out", type=Path, required=True, help="新的 Excel 文件路径（xlsx/xlsm/xlsb/xls/xltx/xltm/xlt）")
     args = parser.parse_args(argv)
     try:
         if args.command == "generate-get":

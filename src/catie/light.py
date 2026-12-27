@@ -1,6 +1,7 @@
 """Read-only Excel GET/report checker driven by CATIE检查规则.xlsx."""
 
 import ast
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from hashlib import sha256
@@ -14,6 +15,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.utils.cell import range_boundaries
 
 from .money import parse_money
+from .excel_io import open_excel, readable_excel, validate_excel, convert_copy
 
 
 SHEETS = ("01_基础参数", "02_数据定位", "03_纵横向检查", "04_勾稽检查", "05_自动识别")
@@ -105,8 +107,7 @@ def _number(value):
 
 
 def load_rules(path: Path):
-    book = load_workbook(path, read_only=True, data_only=True)
-    try:
+    with open_excel(path, read_only=True, data_only=True) as book:
         if any(sheet not in book for sheet in SHEETS):
             raise ValueError("规则文件缺少五张规定工作表")
         params = {_text(row["参数"]): _text(row["参数值"]) for _, row in _rows(book, SHEETS[0])}
@@ -128,52 +129,27 @@ def load_rules(path: Path):
                 checks.append((sheet, no, row))
         auto = tuple(_rows(book, SHEETS[4]))
         return params, locations, tuple(checks), auto
-    finally:
-        book.close()
 
 
 def _recalculate_copy(path: Path, temp: Path):
     """Recalculate only the temporary copy in a private Excel process."""
     shutil.copy2(path, temp)
     try:
-        import pythoncom
-        from win32com.client import DispatchEx
-        pythoncom.CoInitialize()
-        app = DispatchEx("Excel.Application")
-    except Exception as error:
-        if "pythoncom" in locals():
-            pythoncom.CoUninitialize()
-        return False, f"Excel COM 不可用: {error}"
-    book = None
-    try:
-        app.Visible = False
-        app.DisplayAlerts = False
-        app.AskToUpdateLinks = False
-        app.AutomationSecurity = 3
-        book = app.Workbooks.Open(str(temp.resolve()), UpdateLinks=0, ReadOnly=False)
-        app.CalculateFullRebuild()
-        if app.CalculationState != 0:
-            return False, "Excel 重算未完成"
-        book.Save()
+        convert_copy(path, temp, recalculate=True)
         return True, ""
-    except Exception as error:
-        return False, f"Excel 重算失败: {error}"
-    finally:
-        try:
-            if book is not None:
-                book.Close(SaveChanges=False)
-        finally:
-            try:
-                app.Quit()
-            finally:
-                pythoncom.CoUninitialize()
+    except RuntimeError as error:
+        return False, str(error)
 
 
 class ExcelSource:
     def __init__(self, kind: str, original: Path, readable: Path, recalculated: bool, recalc_error: str):
         self.kind, self.original = kind, original
         self.formulas = load_workbook(readable, data_only=False, read_only=False)
-        self.values = load_workbook(readable, data_only=True, read_only=False)
+        try:
+            self.values = load_workbook(readable, data_only=True, read_only=False)
+        except Exception:
+            self.formulas.close()
+            raise
         self.recalculated, self.recalc_error = recalculated, recalc_error
 
     def close(self):
@@ -710,8 +686,8 @@ def check(get_path: Path, report_path: Path, rules_path: Path, out: Path,
           *, scope="全部", report_scope: str | None = None,
           tolerance: Decimal | None = None, recalculate: bool | None = None):
     inputs = tuple(Path(path).resolve() for path in (get_path, report_path, rules_path))
-    if any(path.suffix.lower() != ".xlsx" or not path.is_file() for path in inputs):
-        raise ValueError("输入须为现有 .xlsx 文件")
+    for path in inputs:
+        validate_excel(path)
     params, locations, rules, auto = load_rules(rules_path)
     if tolerance is None:
         tolerance = _number(params.get("金额检查容差"))
@@ -723,21 +699,19 @@ def check(get_path: Path, report_path: Path, rules_path: Path, out: Path,
         raise ValueError("报表口径须为合并或母公司")
     if recalculate is None:
         recalculate = _enabled(params.get("是否重新计算Excel"))
-    with TemporaryDirectory(prefix="catie-") as directory:
+    with TemporaryDirectory(prefix="catie-") as directory, ExitStack() as stack:
         sources = {}
         for kind, path in (("GET", inputs[0]), ("REPORT", inputs[1])):
-            readable = path
+            readable = stack.enter_context(readable_excel(path))
             recalculated, error = False, "公式尚未经 Excel COM 重算"
             if recalculate:
-                readable = Path(directory) / f"{kind}.xlsx"
-                recalculated, error = _recalculate_copy(path, readable)
+                cached = Path(directory) / f"{kind}{readable.suffix}"
+                recalculated, error = _recalculate_copy(readable, cached)
+                readable = cached
             sources[kind] = ExcelSource(kind, path, readable, recalculated, error)
-        try:
-            results, coverage = _run_rules(params, locations, rules, auto, sources,
-                                           tolerance, scope, report_scope)
-        finally:
-            for source in sources.values():
-                source.close()
+            stack.callback(sources[kind].close)
+        results, coverage = _run_rules(params, locations, rules, auto, sources,
+                                       tolerance, scope, report_scope)
     output = Path(out).resolve()
     if any(output == path.resolve() or output in path.resolve().parents for path in inputs):
         raise ValueError("输出目录不能覆盖输入")

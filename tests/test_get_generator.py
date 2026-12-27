@@ -1,10 +1,12 @@
 from docx import Document
 from openpyxl import load_workbook
+import pytest
 
 from catie.get_generator import generate_get
 
 
-def test_word_grid_spans_and_multilevel_header(tmp_path):
+@pytest.mark.parametrize("extension", [".xlsx", ".xlsm", ".xltx", ".xltm"])
+def test_word_grid_spans_and_multilevel_header(tmp_path, extension):
     word = tmp_path / "notes.docx"
     doc = Document()
     doc.add_paragraph("财务报表附注")
@@ -24,7 +26,7 @@ def test_word_grid_spans_and_multilevel_header(tmp_path):
     table.cell(3, 0).text = "合计"
     table.cell(3, 1).text = "100"
     doc.save(word)
-    output, count = generate_get(word, tmp_path / "new_get.xlsx")
+    output, count = generate_get(word, tmp_path / ("new_get" + extension))
     assert count == 1
     book = load_workbook(output)
     ws = book[book.sheetnames[0]]

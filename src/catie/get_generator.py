@@ -9,6 +9,8 @@ from docx.table import Table, _Cell
 from docx.text.paragraph import Paragraph
 from openpyxl import Workbook
 
+from .excel_io import validate_excel, save_excel
+
 
 def _attribute(element, child, name):
     if element is None:
@@ -78,8 +80,9 @@ def generate_get(word_path, output_path):
     source, output = Path(word_path).resolve(), Path(output_path).resolve()
     if source.suffix.lower() != ".docx" or not source.is_file():
         raise ValueError("请选择现有 Word .docx 模板")
-    if output.suffix.lower() != ".xlsx" or output.exists():
-        raise ValueError("输出须为尚不存在的 .xlsx 文件")
+    validate_excel(output, existing=False)
+    if output.exists():
+        raise ValueError("输出须为尚不存在的 Excel 文件")
     document = Document(source)
     book = Workbook()
     book.remove(book.active)
@@ -121,6 +124,8 @@ def generate_get(word_path, output_path):
     for entry in mappings:
         mapping.append(entry)
     output.parent.mkdir(parents=True, exist_ok=True)
-    book.save(output)
-    book.close()
+    try:
+        save_excel(book, output)
+    finally:
+        book.close()
     return output, len(mappings)

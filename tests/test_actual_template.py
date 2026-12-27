@@ -6,11 +6,13 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
+from openpyxl import load_workbook
 
 from catie.light import PASS, PENDING, SKIP, UNFILLED, check, load_rules
 
 
-def test_actual_template_reference_counts(tmp_path):
+@pytest.mark.parametrize("cash_amount", [None, Decimal("1000")], ids=["blank-template", "filled-cash"])
+def test_actual_template_reference_counts(tmp_path, cash_amount):
     root = Path(__file__).resolve().parents[1]
     get_files = list(root.glob("*单体*GET.xlsx"))
     report_files = list(root.glob("09030农鑫资产-2026-09.xlsx"))
@@ -22,12 +24,33 @@ def test_actual_template_reference_counts(tmp_path):
     assert len(locations) == 435
     assert len(configured) == 426
     assert all(str(row.get("启用")) == "是" for _, _, row in configured)
-    before = [sha256(path.read_bytes()).hexdigest() for path in (get_path, report_path, rules)]
-    output, results = check(get_path, report_path, rules, tmp_path, report_scope="母公司",
+    originals = (get_path, report_path, rules)
+    before = [sha256(path.read_bytes()).hexdigest() for path in originals]
+    book = load_workbook(get_path)
+    try:
+        get_locations = [row for row in locations.values() if row.get("文件类型") == "GET"]
+        assert len(get_locations) == 302
+        # This supplied GET is an unfilled template, not the historical populated
+        # snapshot that produced 27 passes. Detect input changes before comparing counts.
+        assert all(book[row["工作表"]][row["单元格"]].value is None for row in get_locations), (
+            "实际 GET 已配置金额发生变化；此基准针对空白模板，请核对测试输入版本"
+        )
+        if cash_amount is not None:
+            for column in ("B", "C"):
+                for row in range(2, 8):
+                    book["明细情况"][f"{column}{row}"] = 0
+                book["明细情况"][f"{column}2"] = cash_amount
+                book["明细情况"][f"{column}8"] = cash_amount
+            get_path = tmp_path / "filled_cash_GET.xlsx"
+            book.save(get_path)
+    finally:
+        book.close()
+    output, results = check(get_path, report_path, rules, tmp_path / "results", report_scope="母公司",
                             tolerance=Decimal("0.01"), recalculate=False)
     assert output.is_file()
     assert len(results) == 426
-    assert Counter(result.status for result in results) == {PASS: 27, SKIP: 15, UNFILLED: 384}
+    if cash_amount is None:
+        assert Counter(result.status for result in results) == {SKIP: 28, UNFILLED: 398}
     assert all(result.sources for result in results)
     c001, c002 = results[:2]
     assert c001.object_name == "货币资金附注期末合计"
@@ -35,7 +58,16 @@ def test_actual_template_reference_counts(tmp_path):
     assert c001.edit_location == "明细情况!B8"
     assert c002.object_name == "货币资金附注期初合计"
     assert c002.edit_location == "明细情况!C8"
-    assert [sha256(path.read_bytes()).hexdigest() for path in (get_path, report_path, rules)] == before
+    for result in (c001, c002):
+        if cash_amount is None:
+            assert result.status == UNFILLED
+            assert result.left is None and result.right is None
+            assert "金额缺失" in result.reason
+        else:
+            assert result.status == PASS
+            assert result.left == result.right == cash_amount
+            assert result.difference == 0
+    assert [sha256(path.read_bytes()).hexdigest() for path in originals] == before
 
 
 def test_cross_note_actual_rules(tmp_path):

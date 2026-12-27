@@ -12,6 +12,7 @@ from openpyxl import load_workbook
 from openpyxl.utils.cell import range_boundaries
 
 from .light import _text, load_rules
+from .excel_io import XML_FORMATS, open_excel, readable_excel, validate_excel, save_rule_changes
 
 
 @dataclass(frozen=True)
@@ -62,9 +63,7 @@ def _source_path(kind, get_path, report_path):
     if source is None:
         raise ValueError(f"请先选择 {kind} 工作簿")
     path = Path(source).resolve()
-    if path.suffix.lower() != ".xlsx" or not path.is_file():
-        raise ValueError(f"{kind} 工作簿不存在或不是 .xlsx")
-    return path
+    return validate_excel(path)
 
 
 def suggest_locations(rules_path, code, *, get_path=None, report_path=None, limit=100):
@@ -83,8 +82,7 @@ def suggest_locations(rules_path, code, *, get_path=None, report_path=None, limi
     col_key = _text(row.get("列关键词"))
     fixed = _text(row.get("单元格"))
     area = _text(row.get("搜索范围"))
-    book = load_workbook(path, read_only=True, data_only=False)
-    try:
+    with open_excel(path, read_only=True, data_only=False) as book:
         names = [name for name in book.sheetnames if not name.startswith("_") and book[name].sheet_state == "visible"]
         names.sort(key=lambda name: (name != sheet_hint, not bool(title and title in name), name))
         found = []
@@ -139,8 +137,6 @@ def suggest_locations(rules_path, code, *, get_path=None, report_path=None, limi
                     if len(found) > limit:
                         return Suggestions(code, kind, tuple(found[:limit]), True)
         return Suggestions(code, kind, tuple(found))
-    finally:
-        book.close()
 
 
 def confirm_location(rules_path, code, *, report_scope, sheet, address,
@@ -149,8 +145,7 @@ def confirm_location(rules_path, code, *, report_scope, sheet, address,
     if report_scope not in {"合并", "母公司"}:
         raise ValueError("请明确选择合并或母公司报表口径")
     rules_path = Path(rules_path).resolve()
-    if not rules_path.is_file() or rules_path.suffix.lower() != ".xlsx":
-        raise ValueError("规则配置文件不存在或不是 .xlsx")
+    validate_excel(rules_path)
     _, locations, _, _ = load_rules(rules_path)
     if code not in locations:
         raise ValueError(f"数据编码不存在: {code}")
@@ -166,14 +161,12 @@ def confirm_location(rules_path, code, *, report_scope, sheet, address,
         raise ValueError("单元格地址无效") from error
     if None in (left, top, right, bottom) or left != right or top != bottom:
         raise ValueError("请确认单个单元格")
-    source = load_workbook(path, read_only=True, data_only=False)
-    try:
+    with open_excel(path, read_only=True, data_only=False) as source:
         if sheet not in source or source[sheet].sheet_state != "visible":
             raise ValueError(f"源工作表不存在或不可见: {sheet}")
         source[sheet][address]  # A confirmed blank amount remains a recorded coverage issue.
-    finally:
-        source.close()
-    book = load_workbook(rules_path)
+    with readable_excel(rules_path) as readable:
+        book = load_workbook(readable, keep_vba=rules_path.suffix.lower() in {".xlsm", ".xltm"})
     backup = None
     temp = None
     try:
@@ -185,20 +178,26 @@ def confirm_location(rules_path, code, *, report_scope, sheet, address,
         row_number = locations[code]["__row__"]
         if _text(ws.cell(row_number, headers["数据编码"]).value) != code:
             raise ValueError("规则文件已变化，请重新加载后确认")
+        changes = []
         for name in ("报表范围", "确认来源文件", "确认时间"):
             if name not in headers:
                 column = ws.max_column + 1
                 ws.cell(1, column, name)
+                changes.append((ws.title, 1, column, name))
                 headers[name] = column
         for name, value in (("工作表", sheet), ("单元格", address), ("定位状态", "已确认"),
                             ("报表范围", report_scope), ("确认来源文件", path.name),
                             ("确认时间", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))):
             ws.cell(row_number, headers[name], value)
+            changes.append((ws.title, row_number, headers[name], value))
         suffix = uuid4().hex[:8]
-        backup = rules_path.with_name(f"{rules_path.stem}_确认前备份_{suffix}.xlsx")
-        temp = rules_path.with_name(f".{rules_path.stem}_{suffix}.tmp.xlsx")
+        backup = rules_path.with_name(f"{rules_path.stem}_确认前备份_{suffix}{rules_path.suffix}")
+        temp = rules_path.with_name(f".{rules_path.stem}_{suffix}.tmp{rules_path.suffix}")
         shutil.copy2(rules_path, backup)
-        book.save(temp)
+        if rules_path.suffix.lower() in XML_FORMATS:
+            book.save(temp)
+        else:
+            save_rule_changes(rules_path, temp, changes)
         os.replace(temp, rules_path)
         return backup
     finally:
