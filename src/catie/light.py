@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell.cell import MergedCell
 from openpyxl.utils.cell import range_boundaries
 
 from .money import parse_money
@@ -54,6 +55,7 @@ class Result:
     current_amount: Decimal | None = None
     expected_amount: Decimal | None = None
     internal_type: str = ""
+    feedback: str = ""
 
 
 class Unavailable(ValueError):
@@ -64,6 +66,54 @@ class MissingValue(Unavailable):
     def __init__(self, source):
         self.source = source
         super().__init__(f"金额缺失: {source.label()}")
+
+
+def _truly_blank(sources, origin):
+    source = sources[origin.kind]
+    formula = source.formulas[origin.sheet][origin.address]
+    value = source.values[origin.sheet][origin.address].value
+    if formula.data_type == "f" and value is None:
+        return False  # A missing formula cache is not evidence of an empty amount.
+    return value is None or isinstance(value, str) and not value.strip()
+
+
+def _pending_feedback(rule, locations, referenced, params, report_scope, is_cast):
+    unbound = [code for code in referenced if _text(locations[code].get("定位状态")) == "待绑定"]
+    if unbound:
+        names = list(dict.fromkeys(_text(locations[code].get("数据名称")) or code for code in unbound))
+        label = "、".join(name[:24] for name in names[:2])
+        return f"待绑定：{label}" + (f"等 {len(unbound)} 处" if len(unbound) > 2 else "")
+    if any(not _scope_allowed(locations[code], params, report_scope) for code in referenced):
+        return "待确认报表口径"
+    return "待确认加计范围并启用" if is_cast else "待确认勾稽关系并启用"
+
+
+def _feedback(item):
+    if item.feedback:
+        return item.feedback
+    if item.status == PASS:
+        return "核对通过"
+    if item.status == FAIL:
+        return "金额存在差异，需复核"
+    if item.status == NA:
+        if "全空不适用" in item.reason:
+            return "明细及合计均为空，本项不适用"
+        if "报表范围" in item.reason:
+            return "不属于本次报表口径"
+        return "规则适用条件不成立"
+    if item.status == PENDING:
+        return "待确认规则是否启用"
+    if item.status == UNFILLED:
+        return "待确认附注是否需填列"
+    for word, summary in (("报表范围", "待确认报表口径"), ("待绑定", "待绑定取数位置"),
+                          ("公式缓存", "待重算公式缓存"), ("工作表不存在", "待核对工作表名称"),
+                          ("金额无效", "待核对金额格式"), ("附注数据缺失", "报表有金额，待补充附注"),
+                          ("列示合计缺失", "明细有金额，待补充合计"),
+                          ("合并区域", "待改正合并单元格定位"),
+                          ("关键词", "待确认行列定位"), ("表达式", "待确认计算公式")):
+        if word in item.reason:
+            return summary
+    return "待核对取数配置或计算条件"
 
 
 def _rows(book, sheet):
@@ -172,6 +222,8 @@ class ExcelSource:
         formula = self.formulas[sheet].cell(top, left)
         value = self.values[sheet].cell(top, left)
         origin = Source(self.kind, self.original, sheet, address)
+        if isinstance(formula, MergedCell):
+            raise Unavailable(f"定位指向合并区域的非首单元格: {origin.label()}")
         if formula.data_type == "f" and value.value is None:
             raise Unavailable(f"公式缓存缺失: {origin.label()}; {self.recalc_error}")
         try:
@@ -466,8 +518,10 @@ def _describe_result(item, sheet_name, rule, locations, related_items):
         suggestion = (f"补充 {edit_location or '附注目标单元格'} 的金额后重新检查"
                       if "附注数据缺失" in item.reason else
                       f"核实 {edit_location or '规则定位'} 及取数原因后重新检查")
+    elif item.status == NA:
+        suggestion = "本次不适用，无需执行本规则"
     else:
-        suggestion = "确认规则适用性和启用状态"
+        suggestion = _feedback(item)
     return replace(item,
                    object_name=_text(rule.get("核对对象")) or object_name,
                    logic=_text(rule.get("规则说明")) or logic,
@@ -475,9 +529,10 @@ def _describe_result(item, sheet_name, rule, locations, related_items):
                    right_meaning=_text(rule.get("右侧含义")) or right_meaning,
                    edit_location=edit_location,
                    source_location=source_location,
-                   suggestion=_text(rule.get("修改建议")) or suggestion,
+                   suggestion=suggestion if item.status in {NA, PENDING} else _text(rule.get("修改建议")) or suggestion,
                    current_amount=item.right,
-                   expected_amount=item.left)
+                   expected_amount=item.left,
+                   feedback=_feedback(item))
 
 
 def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report_scope):
@@ -517,11 +572,51 @@ def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report
                     "附注之间勾稽检查" if is_cross_note else "勾稽")
         if scope != "全部" and scope not in {category, "勾稽" if is_cross_note else "附注检查" if category in {"纵向加计", "横向加计"} else category}:
             continue
+        expression = _text(rule.get("计算表达式") if sheet_name == SHEETS[2] else rule.get("左侧表达式"))
+        target = _text(rule.get("目标数据编码") or rule.get("目标单元格")) if sheet_name == SHEETS[2] else _text(rule.get("右侧表达式"))
+        referenced_codes = [code for code in locations
+                            if re.search(rf"(?<!\w){re.escape(code)}(?!\w)", expression + " " + target)]
+        report_blanks = [missing[code] for code in referenced_codes if code in missing
+                         and missing[code].kind == "REPORT" and _truly_blank(sources, missing[code])]
+        report_errors = [code for code in referenced_codes if code in failures and code not in missing
+                         and _text(locations[code].get("文件类型")).upper() == "REPORT"]
+        # CELL references can be used without a location code. Check them even
+        # when an earlier GET term would otherwise stop expression evaluation.
+        for text in (expression, target):
+            try:
+                if len(text) > 512:
+                    continue
+                tree = ast.parse(_SUM.sub(lambda m: f'SUM_RANGE("{m.group(1)}")', text), mode="eval")
+                if len(list(ast.walk(tree))) > 96:
+                    continue
+                for node in ast.walk(tree):
+                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "CELL"
+                            and len(node.args) == 3 and not node.keywords
+                            and all(isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in node.args)
+                            and node.args[0].value == "REPORT"):
+                        try:
+                            sources["REPORT"].cell(node.args[1].value, node.args[2].value, Decimal(1))
+                        except MissingValue as error:
+                            if _truly_blank(sources, error.source):
+                                report_blanks.append(error.source)
+                        except (Unavailable, ValueError, KeyError):
+                            report_errors.append("CELL")
+            except (SyntaxError, ValueError):
+                pass
+        if expression and target and report_blanks and not report_errors:
+            origins = tuple(dict.fromkeys(report_blanks))
+            results.append(Result(rule_id, category, NA, f"{expression} = {target}",
+                                  reason="报表金额为空，本项不适用", sources=origins,
+                                  feedback="报表金额为空，本项不适用"))
+            continue
         if sheet_name == SHEETS[2] and _text(rule.get("检查类型")) not in {"纵向", "横向"}:
             results.append(Result(rule_id, category, SKIP, reason="检查类型须为纵向或横向"))
             continue
         if not _enabled(rule.get("启用")):
-            results.append(Result(rule_id, category, PENDING, reason="规则未启用，待确认口径与定位"))
+            summary = _pending_feedback(rule, locations, referenced_codes, params, report_scope, sheet_name == SHEETS[2])
+            positions = "；".join(f"{code}: {_position(locations[code])}" for code in referenced_codes)
+            reason = summary + "；规则未启用" + ("；配置位置：" + positions if positions else "")
+            results.append(Result(rule_id, category, PENDING, reason=reason, feedback=summary))
             continue
         rule_scope = _text(rule.get("报表范围"))
         if rule_scope and rule_scope != _text(report_scope):
@@ -531,8 +626,6 @@ def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report
         if condition in {"否", "不适用"}:
             results.append(Result(rule_id, category, NA, reason=f"适用条件: {condition}"))
             continue
-        expression = _text(rule.get("计算表达式") if sheet_name == SHEETS[2] else rule.get("左侧表达式"))
-        target = _text(rule.get("目标数据编码") or rule.get("目标单元格")) if sheet_name == SHEETS[2] else _text(rule.get("右侧表达式"))
         if not expression or not target:
             results.append(Result(rule_id, category, SKIP, reason="规则表达式或目标缺失"))
             continue
@@ -546,8 +639,6 @@ def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report
                       sheet_name == SHEETS[2] and target in facts and "目标有值时空白明细按零" in condition)
         left = right = None
         left_sources = right_sources = ()
-        referenced_codes = [code for code in locations
-                            if re.search(rf"(?<!\w){re.escape(code)}(?!\w)", expression + " " + target)]
         blocked = [(code, failures[code]) for code in referenced_codes
                    if code in failures and code not in missing]
         if blocked:
@@ -670,8 +761,20 @@ def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report
                                            *((facts[code][1]) for code in facts if code in expression or code in target))))
             if isinstance(error, MissingValue):
                 origins = tuple(dict.fromkeys((*origins, error.source)))
+                if error.source.kind == "REPORT" and _truly_blank(sources, error.source):
+                    status, detail = NA, "报表金额为空，本项不适用"
+            summary = ""
+            if status == NA:
+                summary = "报表金额为空，本项不适用"
+            elif status == UNFILLED:
+                positions = list(dict.fromkeys(f"{o.sheet}!{o.address}" for o in origins
+                                               if o.kind == "GET" and _truly_blank(sources, o)))
+                summary = ("待确认附注填列：" + "、".join(positions[:2]) if positions else
+                           "待确认报表填列" if any(o.kind == "REPORT" for o in origins) else
+                           "待确认附注是否需填列")
             results.append(Result(rule_id, category, status, f"{expression} = {target}",
-                                  left, right, None, detail + ("; " + reasons if reasons else ""), origins))
+                                  left, right, None, detail + ("; " + reasons if reasons else ""), origins,
+                                  feedback=summary))
     coverage = []
     active_by_sheet = {}
     for sheet_name, _, rule in rules:
@@ -728,7 +831,7 @@ def _run_rules(params, locations, rules, auto, sources, tolerance, scope, report
                          internal_type="CROSS_NOTE" if item.rule_id.startswith("XN") else
                          _text(rule_index[item.rule_id][1].get("运算符") or rule_index[item.rule_id][1].get("规则类型")) or "EQ")
                  if item.rule_id in rule_index else item for item in results]
-    return described, coverage
+    return [replace(item, feedback=_feedback(item)) for item in described], coverage
 
 
 def check(get_path: Path, report_path: Path, rules_path: Path, out: Path,
@@ -782,7 +885,7 @@ def _export(path, results, coverage, inputs, tolerance, *, report_scope=None, ru
     summary.append(("金额容差（元）", str(tolerance)))
     sheet = book.create_sheet("Results")
     sheet.append(("规则编号", "类型", "状态", "计算过程", "左侧金额（元）", "右侧金额（元）", "差异（元）", "原因", "来源", "跳转",
-                  "核对对象", "逻辑说明", "左侧含义", "右侧含义", "修改位置", "来源位置", "修改建议", "当前金额（元）", "应有金额（元）"))
+                  "核对对象", "逻辑说明", "左侧含义", "右侧含义", "修改位置", "来源位置", "修改建议", "当前金额（元）", "应有金额（元）", "反馈要点"))
     for item in results:
         source_text = "; ".join(source.label() for source in item.sources)
         sheet.append((item.rule_id, item.category, item.status, item.expression,
@@ -793,7 +896,8 @@ def _export(path, results, coverage, inputs, tolerance, *, report_scope=None, ru
                       item.object_name, item.logic, item.left_meaning, item.right_meaning,
                       item.edit_location, item.source_location, item.suggestion,
                       str(item.current_amount) if item.current_amount is not None else None,
-                      str(item.expected_amount) if item.expected_amount is not None else None))
+                      str(item.expected_amount) if item.expected_amount is not None else None,
+                      item.feedback))
         if item.sources:
             target_source = item.sources[-1]
             sheet.cell(sheet.max_row, 10).hyperlink = f"file:///{target_source.path.as_posix()}#'{target_source.sheet}'!{target_source.address}"

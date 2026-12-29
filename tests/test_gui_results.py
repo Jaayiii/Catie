@@ -90,6 +90,20 @@ def test_column_popup_and_multiple_column_filters(filtered_window, monkeypatch):
     assert all("●" not in window.table.horizontalHeaderItem(i).text() for i in range(11))
 
 
+def test_concise_feedback_is_visible_and_full_reason_remains_searchable(filtered_window):
+    window = filtered_window
+    result = replace(window.results[2], status="待确认/未启用", feedback="待绑定：附注合计",
+                     reason="待绑定取数位置；规则未启用；需要核实实际金额列")
+    window._finished(window.output, [result], "")
+    assert window.table.horizontalHeader().visualIndex(10) == 3
+    assert window.table.item(0, 10).text() == "待绑定：附注合计"
+    assert "实际金额列" in window.table.item(0, 10).toolTip()
+    assert "反馈要点：待绑定：附注合计" in window.detail.toPlainText()
+    assert "实际金额列" in window.detail.toPlainText()
+    window.keyword_filter.setText("cash.xlsx")
+    assert visible_ids(window) == ["T003"]
+
+
 def test_filtered_source_jump_keeps_original_row_and_new_run_resets_filters(filtered_window, monkeypatch):
     import sys
     from types import SimpleNamespace

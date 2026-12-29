@@ -1,6 +1,7 @@
 from decimal import Decimal
 from hashlib import sha256
 import shutil
+import pytest
 from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
@@ -134,6 +135,89 @@ def test_zero_report_and_blank_note_pending(tmp_path):
     book.save(report)
     _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
     assert {item.rule_id: item.status for item in results}["TIE"] == UNFILLED
+
+
+@pytest.mark.parametrize("value, expected", [(None, NA), ("", NA), (0, FAIL), ("-", UNFILLED),
+                                            ("=1+1", SKIP), ("#DIV/0!", SKIP)])
+def test_report_empty_is_inapplicable_but_zero_and_reading_errors_are_not(tmp_path, value, expected):
+    get, report, rules = make_books(tmp_path)
+    book = load_workbook(report)
+    book["资产负债表"]["B2"] = value
+    book.save(report)
+    output, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    result = next(r for r in results if r.rule_id == "TIE")
+    assert result.status == expected
+    if expected == NA:
+        assert result.feedback == "报表金额为空，本项不适用"
+        assert result.left is None and result.right is None and result.difference is None
+        assert any(s.kind == "REPORT" and s.address == "B2" for s in result.sources)
+        saved = load_workbook(output, data_only=True)
+        rows = list(saved["Results"].values)
+        assert rows[0][-1] == "反馈要点"
+        assert next(row for row in rows[1:] if row[0] == "TIE")[-1] == result.feedback
+        saved.close()
+
+
+def test_report_empty_precedes_pending_get_and_direct_cell_reference(tmp_path):
+    get, report, rules = make_books(tmp_path, blank=True)
+    book = load_workbook(report)
+    book["资产负债表"]["B2"] = None
+    book.save(report)
+    book = load_workbook(rules)
+    book["02_数据定位"]["I2"] = "待绑定"
+    book["04_勾稽检查"]["F2"] = "否"
+    book["04_勾稽检查"]["D2"] = 'CELL("REPORT","资产负债表","B2")'
+    book.save(rules)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    assert next(r for r in results if r.rule_id == "TIE").status == NA
+
+
+def test_pending_feedback_names_the_confirmation_task(tmp_path):
+    get, report, rules = make_books(tmp_path, blank=True)
+    book = load_workbook(rules)
+    book["04_勾稽检查"]["F2"] = "否"
+    book["02_数据定位"]["I2"] = "待绑定"
+    book.save(rules)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    pending = next(r for r in results if r.rule_id == "TIE")
+    assert pending.status == PENDING
+    assert pending.feedback == "待绑定：附注合计"
+    assert ".xlsx" not in pending.feedback
+    book = load_workbook(rules)
+    book["02_数据定位"]["I2"] = "已确认"
+    book["01_基础参数"].append(("报表范围", "母公司", ""))
+    book.save(rules)
+    _, results = check(get, report, rules, tmp_path / "out", report_scope="合并", recalculate=False)
+    assert next(r for r in results if r.rule_id == "TIE").feedback == "待确认报表口径"
+
+
+def test_empty_report_does_not_hide_another_report_formula_failure(tmp_path):
+    get, report, rules = make_books(tmp_path)
+    book = load_workbook(report)
+    book["资产负债表"]["B2"] = None
+    book["资产负债表"]["B3"] = "=1+1"
+    book.save(report)
+    book = load_workbook(rules)
+    book["02_数据定位"].append(("R_OTHER", "REPORT", "资产负债表", "B3", "其他报表金额", "", "", "", "已确认"))
+    book["04_勾稽检查"]["C2"] = "R_CASH+R_OTHER"
+    book.save(rules)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    result = next(r for r in results if r.rule_id == "TIE")
+    assert result.status == SKIP and "公式缓存" in result.reason
+
+
+def test_merged_report_location_is_not_an_empty_amount(tmp_path):
+    get, report, rules = make_books(tmp_path)
+    book = load_workbook(report)
+    book["资产负债表"].merge_cells("B2:C2")
+    book.save(report)
+    book = load_workbook(rules)
+    book["02_数据定位"]["D3"] = "C2"
+    book.save(rules)
+    _, results = check(get, report, rules, tmp_path / "out", recalculate=False)
+    result = next(r for r in results if r.rule_id == "TIE")
+    assert result.status == SKIP and "合并区域" in result.reason
+    assert result.feedback == "待改正合并单元格定位"
 
 
 def test_explicit_blank_zero_and_special_sheet_reference(tmp_path):

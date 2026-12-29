@@ -30,6 +30,12 @@ def main():
         "待确认/未启用": ("#F3EAFB", "#69408F"),
         "不适用": ("#F1F3F5", "#58616B"),
     }
+    status_help = {
+        "不适用": "报表金额为空或规则适用条件不成立，本次不执行；零金额仍正常核对。",
+        "待确认/未启用": "规则尚未启用；反馈要点说明待绑定位置、待确认口径或待确认的规则关系。",
+        "未填写/待确认": "需确认附注金额或明细的填列要求，具体位置见反馈要点及详情。",
+        "无法检查": "定位、配置、公式缓存或计算条件不满足，不能作为报表空值处理。",
+    }
 
     class JumpField(QLineEdit):
         def __init__(self, jump):
@@ -125,7 +131,7 @@ def main():
                 button.setCheckable(True)
                 button.setChecked(label == "全部")
                 button.setToolTip((f"按{label}状态筛选" if label != "全部" else "显示全部状态")
-                                  + "；可与其他条件组合，数量为全部结果中的数量")
+                                  + "；可与其他条件组合，数量为全部结果中的数量。" + status_help.get(label, ""))
                 button.setStyleSheet(
                     f"QPushButton {{ background: {background}; color: {foreground}; padding: 6px 8px;"
                     " border: 1px solid transparent; border-radius: 4px; }"
@@ -158,7 +164,7 @@ def main():
             self.table.setStyleSheet(
                 "QTableWidget::item:selected { background-color: #D5E5F7; color: #172B45; }")
             self.result_headers = ["规则", "类型", "状态", "核对对象", "逻辑说明", "计算过程",
-                                   "左侧", "右侧", "差异", "修改位置", "原因/来源"]
+                                   "左侧", "右侧", "差异", "修改位置", "反馈要点"]
             self.table.setHorizontalHeaderLabels(self.result_headers)
             for col in range(len(self.result_headers)):
                 self.table.horizontalHeaderItem(col).setIcon(self.style().standardIcon(QStyle.SP_ArrowDown))
@@ -167,11 +173,12 @@ def main():
             self.table.setSelectionMode(QAbstractItemView.SingleSelection)
             self.table.horizontalHeader().sectionClicked.connect(self._column_filter_dialog)
             self.table.horizontalHeader().setToolTip("点击列标题，按本列取值筛选；● 表示该列已筛选")
+            self.table.horizontalHeader().moveSection(10, 3)
             self.table.setColumnWidth(3, 180)
             self.table.setColumnWidth(4, 260)
             self.table.setColumnWidth(5, 270)
             self.table.setColumnWidth(9, 180)
-            self.table.setColumnWidth(10, 260)
+            self.table.setColumnWidth(10, 300)
             self.table.currentCellChanged.connect(lambda row, _col, _previous_row, _previous_col:
                                                   self._show_detail(row))
             self.table.cellDoubleClicked.connect(self._jump)
@@ -292,7 +299,8 @@ def main():
             visible = []
             for row, result in enumerate(self.results):
                 cells = [self.table.item(row, col).text() for col in range(self.table.columnCount())]
-                text = "\n".join([*cells, result.suggestion, result.source_location,
+                text = "\n".join([*cells, result.suggestion, result.source_location, result.reason,
+                                   *(origin.label() for origin in result.sources),
                                    result.left_meaning, result.right_meaning]).casefold()
                 matches = ((status is None or result.status == status)
                            and (category is None or result.category == category)
@@ -468,10 +476,12 @@ def main():
                 values = (item.rule_id, item.category, item.status, item.object_name,
                           item.logic, item.expression, item.left, item.right, item.difference,
                           item.edit_location,
-                          item.reason + (" | " if item.reason and item.sources else "") +
-                          "; ".join(source.label() for source in item.sources))
+                          item.feedback or item.reason)
                 for col, value in enumerate(values):
                     cell = QTableWidgetItem("" if value is None else str(value))
+                    if col == 10:
+                        cell.setToolTip("\n".join(filter(None, [item.reason,
+                                            *(source.label() for source in item.sources)])))
                     background, foreground = status_colors.get(item.status, ("#FFFFFF", "#263238"))
                     cell.setBackground(QColor(background))
                     cell.setForeground(QColor("#243041"))
@@ -504,6 +514,7 @@ def main():
             self.detail.setStyleSheet(
                 f"QTextEdit {{ background-color: {background}; border: 1px solid {foreground}; color: #263238; }}")
             fields = (("规则编号", item.rule_id), ("检查类型", item.category),
+                      ("反馈要点", item.feedback or item.reason),
                       ("核对对象", item.object_name), ("规则说明", item.logic),
                       ("左侧含义", item.left_meaning), ("右侧含义", item.right_meaning),
                       ("计算过程", item.expression), ("修改位置", item.edit_location),
